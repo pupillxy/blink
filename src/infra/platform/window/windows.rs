@@ -506,12 +506,13 @@ pub fn create_pin_window(
     };
     let base64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
 
-    create_pin_window_from_png(app, base64, x, y, w, h)
+    create_pin_window_from_png(app, base64, x, y, w, h, false)
 }
 
 /// 创建固定截图浮动窗口：直接接收 PNG base64 字符串，避免后端再次编码。
 ///
 /// `base64` 支持纯 base64 或 `data:image/png;base64,` 前缀的 data URL。
+/// `translating` 为 true 时，页面默认显示“翻译中...”提示，等待译文覆盖层替换。
 pub fn create_pin_window_from_png(
     app: &AppHandle,
     base64: String,
@@ -519,6 +520,7 @@ pub fn create_pin_window_from_png(
     y: i32,
     w: u32,
     h: u32,
+    translating: bool,
 ) -> Result<String, String> {
     use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
     use uuid::Uuid;
@@ -527,7 +529,12 @@ pub fn create_pin_window_from_png(
 
     // 固定窗口直接用物理像素创建，再由 place_at_physical 强制定位。
     // 避免在不同 DPI 的显示器上因 Tauri 逻辑像素换算导致窗口比例/位置偏差。
-    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(format!("chord-pin.html?label={}", label).into()))
+    let url = if translating {
+        format!("chord-pin.html?label={}&translating=1", label)
+    } else {
+        format!("chord-pin.html?label={}", label)
+    };
+    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
         .title("")
         .inner_size(w as f64, h as f64)
         .position(x as f64, y as f64)

@@ -440,11 +440,13 @@ pub async fn pin_screenshot_png(
     w: u32,
     h: u32,
     base64: String,
+    translating: bool,
 ) -> Result<String, String> {
     let t0 = std::time::Instant::now();
-    let label = crate::infra::platform::window::create_pin_window_from_png(&app, base64.clone(), x, y, w, h)?;
+    let label = crate::infra::platform::window::create_pin_window_from_png(&app, base64.clone(), x, y, w, h, translating)?;
     tracing::info!(
         x, y, w, h,
+        translating,
         elapsed_ms = t0.elapsed().as_millis() as u64,
         base64_len = base64.len(),
         %label,

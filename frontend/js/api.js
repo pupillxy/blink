@@ -131,8 +131,8 @@ export function pinScreenshot(x, y, w, h, rgba) {
 }
 
 /** 固定截图选区：前端已编码为 PNG data URL(base64)，直接传给浮动窗口显示。 */
-export function pinScreenshotPng(x, y, w, h, base64) {
-  return invoke("pin_screenshot_png", { x, y, w, h, base64 });
+export function pinScreenshotPng(x, y, w, h, base64, translating = false) {
+  return invoke("pin_screenshot_png", { x, y, w, h, base64, translating });
 }
 
 /** 对截图选区进行 OCR 识别，并把识别到的文字写入剪贴板。 */

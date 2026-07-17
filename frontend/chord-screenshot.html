@@ -666,6 +666,7 @@
         const r = toPhysical(selection);
         const t0 = now();
         const parts = [];
+        let pinLabel = null;
         try {
           const t1 = now();
           render({ skipBorder: true, skipMask: true });
@@ -681,8 +682,10 @@
 
           const t4 = now();
           // 先固定原始截图，再翻译，最后把译文盖到固定窗上
-          pinScreenshotPng(r.x, r.y, r.w, r.h, dataUrl)
+          // translating=true 让固定窗默认显示“翻译中...”
+          pinScreenshotPng(r.x, r.y, r.w, r.h, dataUrl, true)
             .then((label) => {
+              pinLabel = label;
               parts.push({ name: "pin", ms: now() - t4 });
               // 关闭截图编辑器，让固定窗口立刻显示出来
               hideScreenshotOverlay();
@@ -699,6 +702,8 @@
               const lines = result?.lines || [];
               if (lines.length === 0) {
                 parts.push({ name: "total", ms: now() - t0 });
+                // 未识别到文字时清空“翻译中...”提示
+                emitPinOverlay(label, r.w, r.h, []);
                 showTiming("未识别到文字", parts);
                 sent = false;
                 return;
@@ -734,6 +739,8 @@
             .catch((err) => {
               parts.push({ name: "invoke", ms: now() - t4 });
               parts.push({ name: "total", ms: now() - t0 });
+              // 翻译失败时清空加载提示
+              if (pinLabel) emitPinOverlay(pinLabel, r.w, r.h, []);
               showTiming("翻译失败", parts);
               console.error("截图翻译失败", err);
               sent = false;
