@@ -628,7 +628,7 @@ pub fn show_screenshot_overlay(
         .always_on_top(true)
         .skip_taskbar(true)
         .shadow(false)
-        .resizable(false) // 防止鼠标移到屏幕边缘时出现系统 resize 光标并误触退出
+        .resizable(false) // 防止鼠标移到屏幕边缘时出现系统 resize 光标
         .focused(true)
         .visible(false)
         .build()
@@ -829,7 +829,7 @@ pub fn preheat_secondary_windows(app: AppHandle) {
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .shadow(false)
-                .resizable(false)
+                .resizable(false) // 防止鼠标移到屏幕边缘时出现系统 resize 光标
                 .focused(false)
                 .visible(false)
                 .build()
