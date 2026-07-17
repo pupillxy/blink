@@ -626,12 +626,24 @@ pub fn hide_chord_ball(app: &AppHandle) {
 /// 流程：构建 overlay → SetWindowPos 按物理像素强制定位（绕开 Tauri 逻辑像素接口）
 /// → 前端通过 `blink-screenshot://capture` 协议只读 SESSION 拿 PNG。
 /// 前端拿到图后先铺暗色蒙版，用户拖选才显示亮区；ESC / 失焦 / 确认走 command 层。
+/// 截图 overlay 窗口比虚拟屏幕四周各外扩的物理像素。
+/// 这样窗口实际边框会落在屏幕可见区域之外，鼠标移到屏幕边缘时不会碰到窗口边框，
+/// 从而避免 Windows 在屏幕边缘显示系统 resize 光标。
+const SCREENSHOT_EDGE_MARGIN: i32 = 8;
+
 pub fn show_screenshot_overlay(
     app: &AppHandle,
     meta: crate::infra::platform::screenshot::ScreenCaptureMeta,
 ) -> Result<(), String> {
     use tauri::{WebviewUrl, WebviewWindowBuilder};
     const LABEL: &str = "chord-screenshot";
+
+    let margin = SCREENSHOT_EDGE_MARGIN;
+    let win_x = meta.virtual_x - margin;
+    let win_y = meta.virtual_y - margin;
+    let win_w = meta.width.saturating_add(2 * margin as u32);
+    let win_h = meta.height.saturating_add(2 * margin as u32);
+    let url = format!("chord-screenshot.html?margin={margin}");
 
     // 复用已存在的窗口：先隐藏，再强制整页刷新，确保 JS/DOM/canvas 全部重置。
     // 不再依赖 eval 调用 __blinkReloadScreenshot（webview 执行时机不可靠）。
@@ -640,20 +652,20 @@ pub fn show_screenshot_overlay(
         let _ = win.hide();
         // 预热的窗口 URL 可能是 chord-screenshot.html?preheat=1，这里强制导航到正常 URL，
         // 避免复用时仍带 preheat 参数导致前端不加载截图。
-        let _ = win.eval("location.replace('chord-screenshot.html')");
+        let _ = win.eval(&format!("location.replace('{url}')"));
         if let Ok(hwnd) = win.hwnd() {
             let hwnd = HWND(hwnd.0 as _);
-            place_at_physical(hwnd, meta.virtual_x, meta.virtual_y, meta.width, meta.height);
+            place_at_physical(hwnd, win_x, win_y, win_w, win_h);
             install_screenshot_hit_test_handler(hwnd);
         }
         return Ok(());
     }
 
     // 首次构建：inner_size / position 会被后续 SetWindowPos 覆盖，这里只是让 Tauri 别报参数错。
-    let win = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("chord-screenshot.html".into()))
+    let win = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
         .title("")
-        .inner_size(meta.width as f64, meta.height as f64)
-        .position(meta.virtual_x as f64, meta.virtual_y as f64)
+        .inner_size(win_w as f64, win_h as f64)
+        .position(win_x as f64, win_y as f64)
         .decorations(false)
         .transparent(true) // 透明背景，让 canvas 上的桌面截图独占视觉
         .always_on_top(true)
@@ -667,7 +679,7 @@ pub fn show_screenshot_overlay(
 
     if let Ok(hwnd) = win.hwnd() {
         let hwnd = HWND(hwnd.0 as _);
-        place_at_physical(hwnd, meta.virtual_x, meta.virtual_y, meta.width, meta.height);
+        place_at_physical(hwnd, win_x, win_y, win_w, win_h);
         install_screenshot_hit_test_handler(hwnd);
     }
 
@@ -854,7 +866,7 @@ pub fn preheat_secondary_windows(app: AppHandle) {
         if app.get_webview_window("chord-screenshot").is_none() {
             use tauri::{WebviewUrl, WebviewWindowBuilder};
             // 预热时带 ?preheat=1，前端识别后跳过自动加载，避免空 SESSION 导致弹窗报错。
-            match WebviewWindowBuilder::new(&app, "chord-screenshot", WebviewUrl::App("chord-screenshot.html?preheat=1".into()))
+            match WebviewWindowBuilder::new(&app, "chord-screenshot", WebviewUrl::App(format!("chord-screenshot.html?preheat=1&margin={}", SCREENSHOT_EDGE_MARGIN).into()))
                 .title("")
                 .inner_size(1920.0, 1080.0) // 默认尺寸，实际使用时 place_at_physical 会覆盖
                 .decorations(false)

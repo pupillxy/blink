@@ -6,52 +6,57 @@
     <link rel="stylesheet" href="css/entries/chord-screenshot.css" />
   </head>
   <body>
-    <canvas id="canvas"></canvas>
-    <div id="size-hint"></div>
-    <div id="error-hint"></div>
-    <div id="cursor-preview"></div>
+    <!-- screen-area：与真实屏幕区域对齐，窗口本身比屏幕四周各外扩 margin，
+         这样窗口实际边框落在屏幕可见区域之外，避免鼠标移到屏幕边缘时触发系统 resize 光标。 -->
+    <div id="screen-area">
+      <canvas id="canvas"></canvas>
+      <div id="size-hint"></div>
+      <div id="error-hint"></div>
+      <div id="cursor-preview"></div>
 
-    <!-- 截图编辑器工具栏：选中后显示，方便后续画笔/马赛克/文字等工具扩展 -->
-    <div id="toolbar" class="hidden">
-      <div class="tool-group">
-        <button type="button" data-tool="brush" title="画笔">画笔</button>
-        <button type="button" data-tool="mosaic" title="马赛克">马赛克</button>
-        <button type="button" data-tool="arrow" title="箭头">箭头</button>
-        <button type="button" data-tool="text" title="文字">文字</button>
-        <button type="button" data-tool="eraser" title="橡皮">橡皮</button>
-        <button type="button" data-tool="sticker" title="贴图">贴图</button>
+      <!-- 截图编辑器工具栏：选中后显示，方便后续画笔/马赛克/文字等工具扩展 -->
+      <div id="toolbar" class="hidden">
+        <div class="tool-group">
+          <button type="button" data-tool="brush" title="画笔">画笔</button>
+          <button type="button" data-tool="mosaic" title="马赛克">马赛克</button>
+          <button type="button" data-tool="arrow" title="箭头">箭头</button>
+          <button type="button" data-tool="text" title="文字">文字</button>
+          <button type="button" data-tool="eraser" title="橡皮">橡皮</button>
+          <button type="button" data-tool="sticker" title="贴图">贴图</button>
+        </div>
+        <div class="divider"></div>
+        <div class="action-group">
+          <button type="button" id="btn-cancel" title="取消截图">取消</button>
+          <button type="button" id="btn-ocr" title="识别文字并复制">OCR</button>
+          <button type="button" id="btn-translate" title="截图翻译">翻译</button>
+          <button type="button" id="btn-pin" title="固定到屏幕">固定</button>
+          <button type="button" id="btn-copy" title="复制选区">复制</button>
+        </div>
       </div>
-      <div class="divider"></div>
-      <div class="action-group">
-        <button type="button" id="btn-cancel" title="取消截图">取消</button>
-        <button type="button" id="btn-ocr" title="识别文字并复制">OCR</button>
-        <button type="button" id="btn-translate" title="截图翻译">翻译</button>
-        <button type="button" id="btn-pin" title="固定到屏幕">固定</button>
-        <button type="button" id="btn-copy" title="复制选区">复制</button>
-      </div>
-    </div>
 
-    <!-- 颜色/大小面板：默认隐藏，激活画笔/箭头/文字时显示 -->
-    <div id="tool-panel" class="hidden">
-      <div class="panel-row color-row">
-        <button class="color-swatch active" style="background:#ff4d4d" data-color="#ff4d4d" title="红"></button>
-        <button class="color-swatch" style="background:#4dff4d" data-color="#4dff4d" title="绿"></button>
-        <button class="color-swatch" style="background:#4d9eff" data-color="#4d9eff" title="蓝"></button>
-        <button class="color-swatch" style="background:#ffff4d" data-color="#ffff4d" title="黄"></button>
-        <button class="color-swatch" style="background:#ffffff" data-color="#ffffff" title="白"></button>
-        <button class="color-swatch" style="background:#000000" data-color="#000000" title="黑"></button>
-        <button class="color-swatch custom" id="btn-custom-color" title="自定义颜色">+</button>
-        <input type="color" id="color-picker" value="#ff4d4d" />
-      </div>
-      <div class="panel-row size-row">
-        <span id="size-label">大小: 4</span>
-        <input type="range" id="size-slider" min="1" max="60" value="4" />
+      <!-- 颜色/大小面板：默认隐藏，激活画笔/箭头/文字时显示 -->
+      <div id="tool-panel" class="hidden">
+        <div class="panel-row color-row">
+          <button class="color-swatch active" style="background:#ff4d4d" data-color="#ff4d4d" title="红"></button>
+          <button class="color-swatch" style="background:#4dff4d" data-color="#4dff4d" title="绿"></button>
+          <button class="color-swatch" style="background:#4d9eff" data-color="#4d9eff" title="蓝"></button>
+          <button class="color-swatch" style="background:#ffff4d" data-color="#ffff4d" title="黄"></button>
+          <button class="color-swatch" style="background:#ffffff" data-color="#ffffff" title="白"></button>
+          <button class="color-swatch" style="background:#000000" data-color="#000000" title="黑"></button>
+          <button class="color-swatch custom" id="btn-custom-color" title="自定义颜色">+</button>
+          <input type="color" id="color-picker" value="#ff4d4d" />
+        </div>
+        <div class="panel-row size-row">
+          <span id="size-label">大小: 4</span>
+          <input type="range" id="size-slider" min="1" max="60" value="4" />
+        </div>
       </div>
     </div>
 
     <script type="module">
       import { captureRegion, captureRegionPng, hideScreenshotOverlay, screenshotOverlayReady, readClipboardImage, pinScreenshotPng, emitPinOverlay, ocrScreenshot, translateScreenshot } from "./js/api.js";
 
+      const screenArea = document.getElementById("screen-area");
       const canvas = document.getElementById("canvas");
       const ctx = canvas.getContext("2d");
       const sizeHint = document.getElementById("size-hint");
@@ -125,6 +130,9 @@
 
       const urlParams = new URLSearchParams(window.location.search);
       const isPreheat = urlParams.get("preheat") === "1";
+      // 后端把窗口比虚拟屏幕外扩 margin（物理像素），这里换算成 CSS 像素用于对齐 screen-area。
+      const edgeMarginPhys = parseInt(urlParams.get("margin") || "0", 10);
+      const edgeMarginCss = edgeMarginPhys / dpr();
 
       resetState();
       if (!isPreheat) {
@@ -188,6 +196,13 @@
           screenshot = img;
           canvas.width = img.width;
           canvas.height = img.height;
+          // 将 screen-area 对齐到真实屏幕区域（窗口本身外扩了 edgeMargin）
+          if (edgeMarginPhys > 0) {
+            screenArea.style.left = `${edgeMarginCss}px`;
+            screenArea.style.top = `${edgeMarginCss}px`;
+            screenArea.style.width = `${img.width / dpr()}px`;
+            screenArea.style.height = `${img.height / dpr()}px`;
+          }
           // 建一份原图 canvas，供马赛克像素化采样
           originalCanvas = document.createElement("canvas");
           originalCanvas.width = img.width;
@@ -993,9 +1008,9 @@
             break;
         }
 
-        // clamp 到屏幕内
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
+        // clamp 到真实屏幕内（用 canvas 尺寸，因为它对应截图 CSS 尺寸）
+        const vw = canvas.width / dpr();
+        const vh = canvas.height / dpr();
         if (nx < 0) { nx = 0; }
         if (ny < 0) { ny = 0; }
         if (nx + nw > vw) { nx = vw - nw; }
@@ -1476,11 +1491,13 @@
             el.insertBefore(span, el.firstChild);
             const baselineY = span.getBoundingClientRect().top;
             el.removeChild(span);
+            // 文字输入框现在放在 #screen-area 里，需要减掉 screen-area 偏移得到截图坐标
+            const areaRect = screenArea.getBoundingClientRect();
             drawObjects.push({
               type: "text",
               text,
-              x: inputRect.left * dpr(),
-              y: baselineY * dpr(),
+              x: (inputRect.left - areaRect.left) * dpr(),
+              y: (baselineY - areaRect.top) * dpr(),
               color: toolColor,
               size,
               baseline: "alphabetic",
@@ -1508,8 +1525,9 @@
         const cssH = toolbar.offsetHeight || 44;
         let top = rect.y + rect.h + 8;
         let left = rect.x + rect.w / 2 - cssW / 2;
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
+        // toolbar 现在放在 #screen-area 里，边界用 screen-area（真实屏幕区域）而不是整个窗口
+        const vw = screenArea.clientWidth || window.innerWidth;
+        const vh = screenArea.clientHeight || window.innerHeight;
 
         // 水平方向：优先居中，必要时贴边
         if (left < 8) left = 8;
