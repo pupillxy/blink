@@ -1,5 +1,6 @@
 //! 键盘交互：结果导航、激活、ESC 隐藏、修饰键默认行为屏蔽。
 //! 0.8.1：Tab / ArrowRight 拦截接受 ghost text 补全（视配置 autosuggest_tab_key）。
+//! 0.9.x：Chord 触发不再硬编码 Alt+字母，而是按用户配置的组合键匹配。
 
 import { hideWindow, triggerChord, isAltDown } from "./api.js";
 import { activateItem } from "./actions.js";
@@ -11,7 +12,7 @@ import { queryEl, resultsEl } from "./dom.js";
 
 /** 绑定全部键盘监听 + 滚轮翻页。 */
 export function init() {
-  // 0.8.5 Chord：Alt+字母触发（捕获阶段，最优先；独立于 onNavigation，不依赖 hasItems）
+  // Chord：按配置组合键触发（捕获阶段，最优先；独立于 onNavigation，不依赖 hasItems）
   document.addEventListener("keydown", onChordTrigger, true);
   document.addEventListener("keydown", onAutosuggestAccept, true); // 捕获阶段，优先其他 handler
   document.addEventListener("keydown", onNavigation);
@@ -102,37 +103,64 @@ function onBlockModifiers(e) {
   }
 }
 
-// ── Chord 触发（0.8.5）：Alt+字母 → trigger_chord ──────────────────────────────
-// 现状 onNavigation 的 altKey 分支只覆盖 Alt+1~9（选候选，且依赖 hasItems）。
-// Chord 触发不依赖搜索结果，故独立 handler + 捕获阶段优先。
-// 时序自洽（§6.2）：Alt+Q 的 Q 是 hook 状态机的「异键」→ aborted → Alt keyup 判 hold
-// → 不发 Tap → 不 toggle hide；前端 preventDefault 保 Q 不进输入框。
+// ── Chord 触发：按配置组合键匹配 → trigger_chord ─────────────────────────────
+// 0.9.x 重构：不再硬编码 Alt+字母。用户可在设置页为每个 Chord 动作录制任意组合键
+// （Alt/Ctrl/Shift/Win + 字母/数字/功能键等）。
 //
 // **门禁**（§6.4 修正）：Chord 只在「用户还没开始交互」时触发——
 //   query 为空 **且** 结果列表为空。任一非空说明用户已在打字/浏览结果，
-//   此时 Alt+字母应正常进搜索框，别被 Chord 吞掉。
-//   典型场景：用户输入"剪贴板"后按 Alt+C 想输入 C——不该触发 Chord，字母正常入框。
+//   此时组合键应正常进搜索框，别被 Chord 吞掉。
 
-const CHORD_KEYS = new Set(["a", "q", "c"]);
+const MODIFIER_KEYS = new Set(["Alt", "Control", "Shift", "Meta"]);
 
-// 触发后端 trigger_chord（Alt+Q 划词会在后端显示 chord-ball 悬浮窗）。
-function fireChord(key) {
-  console.log(`[chord] Alt+${key.toUpperCase()} triggered`);
-  triggerChord(key).catch((e) => console.warn("[chord] trigger_chord 失败", e));
+/** 把 keydown 事件转成可匹配的绑定对象（修饰键小写、主键小写）。 */
+function eventToBinding(e) {
+  const modifiers = [];
+  if (e.altKey) modifiers.push("alt");
+  if (e.ctrlKey) modifiers.push("ctrl");
+  if (e.shiftKey) modifiers.push("shift");
+  if (e.metaKey) modifiers.push("meta");
+
+  let key = e.key;
+  // 字母统一小写；特殊键保留原名（如 ArrowUp / Enter / F1）
+  if (key.length === 1) {
+    key = key.toLowerCase();
+  } else {
+    key = key.toLowerCase();
+  }
+
+  return { modifiers, key };
+}
+
+/** 判断两个绑定是否等价（忽略修饰键顺序、主键大小写）。 */
+function bindingEquals(a, b) {
+  if (a.key !== b.key) return false;
+  const ma = [...a.modifiers].sort();
+  const mb = [...b.modifiers].sort();
+  if (ma.length !== mb.length) return false;
+  return ma.every((m, i) => m === mb[i]);
+}
+
+/** 触发后端 trigger_chord。 */
+function fireChord(binding) {
+  console.log(`[chord] ${binding.display || binding.modifiers.join("+") + "+" + binding.key} triggered`);
+  triggerChord(binding).catch((e) => console.warn("[chord] trigger_chord 失败", e));
 }
 
 function onChordTrigger(e) {
-  if (!e.altKey) return;
   if (e.isComposing || e.keyCode === 229) return; // IME 组字放行
-  const key = e.key.toLowerCase();
-  if (!CHORD_KEYS.has(key)) return;
-  // 门禁：query 空 + 结果为空才触发（用户还没开始交互）。
-  // trim 是防"只有空格"也被判非空。同 setAlt 里的可见性门禁一致——
-  // 触发与显示门禁共用同一条件，避免"菜单不该显示但按 Alt+C 生效"或反之。
+  if (MODIFIER_KEYS.has(e.key)) return; // 单独修饰键不做 chord 主键
+
+  const pressed = eventToBinding(e);
   if (!chordEligible()) return;
+
+  const bindings = chord.getBindings();
+  const matched = bindings.find((b) => bindingEquals(b, pressed));
+  if (!matched) return;
+
   e.preventDefault(); // 不进输入框
   e.stopPropagation();
-  fireChord(key);
+  fireChord(matched);
 }
 
 /** Chord 触发/显示的统一门禁条件。

@@ -9,57 +9,215 @@
     <canvas id="canvas"></canvas>
     <div id="size-hint"></div>
     <div id="error-hint"></div>
+    <div id="cursor-preview"></div>
+
+    <!-- 截图编辑器工具栏：选中后显示，方便后续画笔/马赛克/文字等工具扩展 -->
+    <div id="toolbar" class="hidden">
+      <div class="tool-group">
+        <button type="button" data-tool="brush" title="画笔">画笔</button>
+        <button type="button" data-tool="mosaic" title="马赛克">马赛克</button>
+        <button type="button" data-tool="arrow" title="箭头">箭头</button>
+        <button type="button" data-tool="text" title="文字">文字</button>
+        <button type="button" data-tool="eraser" title="橡皮">橡皮</button>
+        <button type="button" data-tool="sticker" title="贴图">贴图</button>
+      </div>
+      <div class="divider"></div>
+      <div class="action-group">
+        <button type="button" id="btn-cancel" title="取消截图">取消</button>
+        <button type="button" id="btn-ocr" title="识别文字并复制">OCR</button>
+        <button type="button" id="btn-translate" title="截图翻译">翻译</button>
+        <button type="button" id="btn-pin" title="固定到屏幕">固定</button>
+        <button type="button" id="btn-copy" title="复制选区">复制</button>
+      </div>
+    </div>
+
+    <!-- 颜色/大小面板：默认隐藏，激活画笔/箭头/文字时显示 -->
+    <div id="tool-panel" class="hidden">
+      <div class="panel-row color-row">
+        <button class="color-swatch active" style="background:#ff4d4d" data-color="#ff4d4d" title="红"></button>
+        <button class="color-swatch" style="background:#4dff4d" data-color="#4dff4d" title="绿"></button>
+        <button class="color-swatch" style="background:#4d9eff" data-color="#4d9eff" title="蓝"></button>
+        <button class="color-swatch" style="background:#ffff4d" data-color="#ffff4d" title="黄"></button>
+        <button class="color-swatch" style="background:#ffffff" data-color="#ffffff" title="白"></button>
+        <button class="color-swatch" style="background:#000000" data-color="#000000" title="黑"></button>
+        <button class="color-swatch custom" id="btn-custom-color" title="自定义颜色">+</button>
+        <input type="color" id="color-picker" value="#ff4d4d" />
+      </div>
+      <div class="panel-row size-row">
+        <span id="size-label">大小: 4</span>
+        <input type="range" id="size-slider" min="1" max="60" value="4" />
+      </div>
+    </div>
+
     <script type="module">
-      import { captureRegion, hideScreenshotOverlay } from "./js/api.js";
+      import { captureRegion, captureRegionPng, hideScreenshotOverlay, screenshotOverlayReady, readClipboardImage, pinScreenshotPng, emitPinOverlay, ocrScreenshot, translateScreenshot } from "./js/api.js";
 
       const canvas = document.getElementById("canvas");
       const ctx = canvas.getContext("2d");
       const sizeHint = document.getElementById("size-hint");
       const errorHint = document.getElementById("error-hint");
+      const toolbar = document.getElementById("toolbar");
+      const toolPanel = document.getElementById("tool-panel");
+      const cursorPreview = document.getElementById("cursor-preview");
+      const sizeSlider = document.getElementById("size-slider");
+      const sizeLabel = document.getElementById("size-label");
+      const colorPicker = document.getElementById("color-picker");
+      const btnCustomColor = document.getElementById("btn-custom-color");
+
+      // 生成白色十字准星光标（PNG data URL），避免系统黑色 crosshair 在暗色/灰色背景上看不见。
+      // 注意：鼠标光标的外观本质上必须是一张图片，没法像文字那样直接“改颜色”。
+      const crosshairCursorUrl = (() => {
+        const c = document.createElement("canvas");
+        c.width = 21;
+        c.height = 21;
+        const x = c.getContext("2d");
+        x.strokeStyle = "rgba(255,255,255,0.95)";
+        x.lineWidth = 2;
+        x.lineCap = "round";
+        x.beginPath();
+        x.moveTo(10.5, 0); x.lineTo(10.5, 21);
+        x.moveTo(0, 10.5); x.lineTo(21, 10.5);
+        x.stroke();
+        return c.toDataURL("image/png");
+      })();
 
       let screenshot = null;
-      // 选区坐标存 CSS 逻辑像素（鼠标事件的 offsetX/Y 天然给的就是它），
-      // 只在最后 send 时乘 DPR 转成物理像素——单一变换点，好排查偏移。
-      let startX = 0, startY = 0;
-      let endX = 0, endY = 0;
+      let originalCanvas = null; // 用于马赛克取原图像素
+      let startX = 0, startY = 0, endX = 0, endY = 0;
       let isDragging = false;
-      let sent = false; // 防止 mouseup 触发两次
-      let clickTimeout = null; // 双击检测：单击后 200ms 内再点 → 全屏截图
+      let sent = false;
+      let clickTimeout = null;
+      let mode = "selecting"; // selecting | editing
+      let selection = null;   // 最终选区（CSS 像素），编辑态保留
+      let currentTool = null; // brush / mosaic / arrow / text / eraser
+      let dashOffset = 0;
+      let dashRaf = null;
 
-      loadScreenshot();
+      // 编辑对象列表
+      let drawObjects = [];
+      let isDrawing = false;
+      let tempObject = null;
+      let activeTextInput = null;
+
+      // 工具配置
+      let toolColor = "#ff4d4d";
+      const toolSizes = {
+        brush: 4,
+        mosaic: 20,
+        arrow: 4,
+        text: 20,
+        eraser: 12,
+      };
+
+      // 防止并发/过期图片加载导致状态错乱
+      let loadSession = 0;
+      let pendingImg = null;
+
+      // 选区拖拽/调整大小
+      const HANDLE_SIZE_CSS = 8; // 边缘感应区（CSS 像素）
+      let isResizing = false;
+      let resizeHandle = "none"; // none | move | n | s | e | w | ne | nw | se | sw
+      let dragStart = null;      // { x, y, rect }
+
+      // 贴图对象交互
+      let activeStickerIndex = -1; // 当前正在拖拽/缩放的贴图在 drawObjects 中的索引
+      let stickerDragStart = null; // { x, y, obj }
+
+      const urlParams = new URLSearchParams(window.location.search);
+      const isPreheat = urlParams.get("preheat") === "1";
+
+      resetState();
+      if (!isPreheat) {
+        loadScreenshot();
+      }
 
       // 后端复用窗口时调用此函数触发重新加载
       window.__blinkReloadScreenshot = function () {
-        isDragging = false;
-        sent = false;
-        screenshot = null;
-        sizeHint.style.display = "none";
-        errorHint.style.display = "none";
-        // 立刻清 canvas —— show → img.onload 之间有 ~几十ms 空档，
-        // 不清的话用户会看到上次结束时的画面（老蓝色虚线框闪一下）。
-        // 顺便把 canvas 内部尺寸复位到 1x1，避免旧图残留占用大 buffer。
-        if (canvas.width > 0) {
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
-        }
+        resetState();
         loadScreenshot();
       };
 
-      function loadScreenshot() {
-        // Tauri v2 在 Windows 上会把 `blink-screenshot://` 重写成
-        // `http://blink-screenshot.localhost/`（与 blink-icon 同），直接用后者最稳。
-        // 加缓存破坏参数——WebView2 复用窗口时如果 URL 完全一致会走缓存。
+      function resetState() {
+        loadSession += 1;
+        if (pendingImg) {
+          pendingImg.onload = null;
+          pendingImg.onerror = null;
+          pendingImg = null;
+        }
+        isDragging = false;
+        isResizing = false;
+        resizeHandle = "none";
+        dragStart = null;
+        isDrawing = false;
+        sent = false;
+        mode = "selecting";
+        selection = null;
+        currentTool = null;
+        drawObjects = [];
+        tempObject = null;
+        activeStickerIndex = -1;
+        stickerDragStart = null;
+        if (activeTextInput && activeTextInput.parentNode) {
+          activeTextInput.parentNode.removeChild(activeTextInput);
+        }
+        activeTextInput = null;
+        sizeHint.style.display = "none";
+        errorHint.style.display = "none";
+        toolbar.classList.add("hidden");
+        toolPanel.classList.add("hidden");
+        cursorPreview.style.display = "none";
+        stopDashAnimation();
+        clearActiveTools();
+        updateCursor();
+        screenshot = null;
+        originalCanvas = null;
+        // 强制清空画布并隐藏，等待新截图加载完成后再显示
+        canvas.style.opacity = "0";
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+
+      function loadScreenshot(retryCount = 0) {
+        const mySession = loadSession;
         const img = new Image();
+        img.crossOrigin = "anonymous";
+        pendingImg = img;
         img.onload = () => {
+          if (mySession !== loadSession) return; // 过期加载直接忽略
+          pendingImg = null;
           screenshot = img;
-          // canvas 内部像素 = 截图的物理像素（BitBlt 产出）
           canvas.width = img.width;
           canvas.height = img.height;
-          drawDimmed();
+          // 建一份原图 canvas，供马赛克像素化采样
+          originalCanvas = document.createElement("canvas");
+          originalCanvas.width = img.width;
+          originalCanvas.height = img.height;
+          const octx = originalCanvas.getContext("2d");
+          octx.drawImage(img, 0, 0);
+          render();
+          // 新图渲染完成后再显示 canvas，避免复用窗口时闪现上次内容
+          canvas.style.opacity = "1";
+          // 通知后端可以显示窗口了（Rust 侧会等到新帧渲染完再 show）
+          screenshotOverlayReady().catch((err) => {
+            console.error("screenshotOverlayReady 通知失败", err);
+          });
         };
         img.onerror = (e) => {
+          pendingImg = null;
+          if (mySession !== loadSession) return;
+          // SESSION 可能尚未就绪，短暂重试避免偶发 404
+          if (retryCount < 3) {
+            console.warn(`截图加载失败，${50 * (retryCount + 1)}ms 后重试 (${retryCount + 1}/3)`);
+            setTimeout(() => loadScreenshot(retryCount + 1), 50 * (retryCount + 1));
+            return;
+          }
           console.error("截图加载失败", e);
           errorHint.textContent = "截图加载失败，按 ESC 关闭";
           errorHint.style.display = "block";
+          // 即使加载失败也显示窗口，让用户能看到错误提示并关闭
+          screenshotOverlayReady().catch((err) => {
+            console.error("screenshotOverlayReady 通知失败", err);
+          });
         };
         img.src = "http://blink-screenshot.localhost/capture?t=" + Date.now();
       }
@@ -67,7 +225,93 @@
       // ── 鼠标事件 ──────────────────────────────────────
 
       canvas.addEventListener("mousedown", (e) => {
-        if (!screenshot || e.button !== 0) return; // 只响应左键
+        if (!screenshot || e.button !== 0) return;
+        const px = e.offsetX * dpr();
+        const py = e.offsetY * dpr();
+
+        if (mode === "editing") {
+          if (currentTool === "text") {
+            if (isInsideSelection(px, py)) {
+              createTextInput(e.offsetX, e.offsetY);
+            }
+            return;
+          }
+          if (currentTool && isInsideSelection(px, py)) {
+            if (currentTool === "sticker") {
+              // 贴图工具：若点在已有贴图上则优先操作贴图，否则粘贴新贴图
+              const stickerHit = getStickerAt(e.offsetX, e.offsetY);
+              if (stickerHit.index >= 0) {
+                currentTool = null;
+                clearActiveTools();
+                toolPanel.classList.add("hidden");
+                activeStickerIndex = stickerHit.index;
+                isResizing = true;
+                resizeHandle = stickerHit.handle;
+                stickerDragStart = {
+                  x: e.offsetX,
+                  y: e.offsetY,
+                  obj: { ...drawObjects[stickerHit.index] },
+                };
+                render();
+                return;
+              }
+              pasteStickerAt(e.offsetX, e.offsetY);
+              return;
+            }
+            isDrawing = true;
+            if (currentTool === "brush" || currentTool === "eraser") {
+              tempObject = {
+                type: currentTool,
+                color: currentTool === "eraser" ? null : toolColor,
+                size: getToolSize(),
+                points: [{ x: px, y: py }],
+              };
+            } else if (currentTool === "mosaic") {
+              tempObject = {
+                type: "mosaic",
+                size: getToolSize(),
+                points: [{ x: px, y: py }],
+              };
+            } else if (currentTool === "arrow") {
+              tempObject = {
+                type: "arrow",
+                color: toolColor,
+                size: getToolSize(),
+                start: { x: px, y: py },
+                end: { x: px, y: py },
+              };
+            }
+            render();
+            return;
+          }
+          // 没有激活工具：优先判断是否在贴图上，进入贴图拖拽/缩放
+          if (!currentTool) {
+            const stickerHit = getStickerAt(e.offsetX, e.offsetY);
+            if (stickerHit.index >= 0) {
+              activeStickerIndex = stickerHit.index;
+              isResizing = true;
+              resizeHandle = stickerHit.handle;
+              stickerDragStart = {
+                x: e.offsetX,
+                y: e.offsetY,
+                obj: { ...drawObjects[stickerHit.index] },
+              };
+              render();
+              return;
+            }
+            const handle = getHandleAt(e.offsetX, e.offsetY);
+            if (handle !== "none") {
+              isResizing = true;
+              resizeHandle = handle;
+              dragStart = { x: e.offsetX, y: e.offsetY, rect: { ...selection } };
+              activeStickerIndex = -1;
+              return;
+            }
+            activeStickerIndex = -1;
+            enterSelecting();
+          }
+        }
+
         isDragging = true;
         sent = false;
         startX = e.offsetX;
@@ -77,39 +321,140 @@
       });
 
       canvas.addEventListener("mousemove", (e) => {
-        if (!screenshot || !isDragging) return;
-        endX = e.offsetX;
-        endY = e.offsetY;
-        drawSelection();
+        if (!screenshot) return;
+        const px = e.offsetX * dpr();
+        const py = e.offsetY * dpr();
+
+        if (mode === "selecting" && isDragging) {
+          endX = e.offsetX;
+          endY = e.offsetY;
+          render();
+          return;
+        }
+        if (mode === "editing" && isResizing && stickerDragStart && activeStickerIndex >= 0) {
+          updateStickerByDrag(e.offsetX, e.offsetY);
+          render();
+          return;
+        }
+        if (mode === "editing" && isResizing && dragStart) {
+          updateSelectionByDrag(e.offsetX, e.offsetY);
+          render();
+          positionToolbar(selection);
+          return;
+        }
+        if (mode === "editing" && isDrawing && tempObject) {
+          if (tempObject.type === "brush" || tempObject.type === "eraser" || tempObject.type === "mosaic") {
+            if (e.shiftKey && tempObject.points.length > 0) {
+              // 按住 Shift：画笔/马赛克变为从起点到当前点的直线
+              const start = tempObject.points[0];
+              tempObject.points = [start, { x: px, y: py }];
+            } else {
+              tempObject.points.push({ x: px, y: py });
+            }
+          } else if (tempObject.type === "arrow") {
+            tempObject.end = { x: px, y: py };
+          }
+          render();
+          return;
+        }
+
+        // 没有进行任何操作时，根据鼠标位置更新光标
+        if (mode === "editing" && !currentTool) {
+          const stickerHit = getStickerAt(e.offsetX, e.offsetY);
+          if (stickerHit.index >= 0) {
+            updateCursorByHandle(stickerHit.handle);
+          } else {
+            const handle = getHandleAt(e.offsetX, e.offsetY);
+            updateCursorByHandle(handle);
+          }
+        } else if (currentTool === "sticker") {
+          canvas.style.cursor = "copy";
+          cursorPreview.style.display = "none";
+        } else {
+          updateCursorPreview(e.offsetX, e.offsetY);
+        }
       });
 
       canvas.addEventListener("mouseup", (e) => {
-        if (!screenshot || !isDragging) return;
-        isDragging = false;
-        endX = e.offsetX;
-        endY = e.offsetY;
+        if (!screenshot) return;
+        if (mode === "selecting" && isDragging) {
+          isDragging = false;
+          endX = e.offsetX;
+          endY = e.offsetY;
 
-        const rect = norm(startX, startY, endX, endY);
-        if (rect.w < 3 || rect.h < 3) {
-          // 太小视为"单击"——延迟隐藏，给双击留窗口（dblclick 在第二次 mouseup 后才触发）
-          if (clickTimeout) clearTimeout(clickTimeout);
-          clickTimeout = setTimeout(() => {
-            clickTimeout = null;
-            hideScreenshotOverlay();
-          }, 200);
+          const rect = norm(startX, startY, endX, endY);
+          if (rect.w < 3 || rect.h < 3) {
+            if (clickTimeout) clearTimeout(clickTimeout);
+            clickTimeout = setTimeout(() => {
+              clickTimeout = null;
+              hideScreenshotOverlay();
+            }, 200);
+            return;
+          }
+          if (sent) return;
+          enterEditing(rect);
           return;
         }
-        if (sent) return;
-        sent = true;
-        sendSelection(rect);
+
+        if (mode === "editing" && isResizing) {
+          isResizing = false;
+          resizeHandle = "none";
+          dragStart = null;
+          stickerDragStart = null;
+          render();
+          return;
+        }
+
+        if (mode === "editing" && isDrawing && tempObject) {
+          isDrawing = false;
+          if (tempObject.type === "eraser") {
+            eraseObjectsByStroke(tempObject);
+            tempObject = null;
+          } else {
+            drawObjects.push(tempObject);
+          }
+          tempObject = null;
+          render();
+        }
       });
 
-      // 双击全屏截图：两次快速点击（<200ms，位置相近）→ 截取整个屏幕
+      canvas.addEventListener("mouseleave", () => {
+        cursorPreview.style.display = "none";
+      });
+
+      canvas.addEventListener("mouseenter", () => {
+        updateCursor();
+      });
+
+      canvas.addEventListener("wheel", (e) => {
+        if (mode !== "editing") return;
+        e.preventDefault();
+        const delta = Math.sign(e.deltaY);
+        // 没有激活工具但选中了贴图：滚轮缩放贴图
+        if (!currentTool && activeStickerIndex >= 0) {
+          resizeActiveSticker(delta);
+          return;
+        }
+        if (!currentTool) return;
+        const limits = {
+          brush: { min: 1, max: 20 },
+          mosaic: { min: 10, max: 60 },
+          arrow: { min: 1, max: 20 },
+          text: { min: 10, max: 60 },
+          eraser: { min: 4, max: 40 },
+        };
+        const lim = limits[currentTool] || { min: 1, max: 60 };
+        let size = toolSizes[currentTool] - delta * (currentTool === "mosaic" ? 5 : 1);
+        size = Math.max(lim.min, Math.min(lim.max, size));
+        toolSizes[currentTool] = size;
+        updateSizeUI();
+        updateCursor();
+      }, { passive: false });
+
       canvas.addEventListener("dblclick", (e) => {
-        if (!screenshot || sent) return;
+        if (!screenshot || sent || mode !== "selecting") return;
         if (clickTimeout) { clearTimeout(clickTimeout); clickTimeout = null; }
         sent = true;
-        // canvas.width/height 就是物理像素（BitBlt 产出），直接传
         captureRegion(0, 0, canvas.width, canvas.height).catch((err) => {
           console.error("全屏截图失败", err);
           errorHint.textContent = "截图保存失败：" + err;
@@ -118,7 +463,6 @@
         });
       });
 
-      // 右键取消截图
       canvas.addEventListener("contextmenu", (e) => {
         e.preventDefault();
         hideScreenshotOverlay();
@@ -127,79 +471,1110 @@
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
           e.preventDefault();
+          if (activeTextInput) {
+            activeTextInput.blur();
+            return;
+          }
           hideScreenshotOverlay();
+          return;
+        }
+        // 编辑态下 Ctrl+V 直接粘贴剪贴板图片为贴图
+        if (mode === "editing" && e.ctrlKey && (e.key === "v" || e.key === "V") && !activeTextInput) {
+          e.preventDefault();
+          if (selection) {
+            pasteStickerAt(selection.x + selection.w / 2, selection.y + selection.h / 2);
+          }
         }
       });
 
-      // 失焦兜底：用户按 Win 键/切走 → 关掉 overlay 避免卡屏
       window.addEventListener("blur", () => {
         hideScreenshotOverlay();
       });
 
+      // ── 工具栏交互 ────────────────────────────────────
+
+      toolbar.querySelectorAll("[data-tool]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tool = btn.dataset.tool;
+          if (currentTool === tool) {
+            currentTool = null;
+            btn.classList.remove("active");
+            toolPanel.classList.add("hidden");
+          } else {
+            clearActiveTools();
+            currentTool = tool;
+            btn.classList.add("active");
+            showToolPanel(tool);
+          }
+          updateCursor();
+        });
+      });
+
+      function getSelectionPngDataUrl() {
+        const r = toPhysical(selection);
+        const tmp = document.createElement("canvas");
+        tmp.width = r.w;
+        tmp.height = r.h;
+        const tctx = tmp.getContext("2d");
+        // canvas 已包含原图与所有编辑内容，直接截取选区区域
+        tctx.drawImage(canvas, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+        return tmp.toDataURL("image/png");
+      }
+
+      function now() {
+        return performance.now();
+      }
+
+      function showTiming(label, parts) {
+        const text = `${label}: ${parts.map((p) => `${p.name}=${p.ms.toFixed(1)}ms`).join(", ")}`;
+        errorHint.textContent = text;
+        errorHint.style.display = "block";
+        errorHint.style.background = "rgba(0, 0, 0, 0.85)";
+        errorHint.style.zIndex = "999999";
+        console.log(text);
+      }
+
+      document.getElementById("btn-copy").addEventListener("click", () => {
+        if (!selection || sent) return;
+        sent = true;
+        const r = toPhysical(selection);
+        const t0 = now();
+        const parts = [];
+        try {
+          const t1 = now();
+          render({ skipBorder: true, skipMask: true });
+          parts.push({ name: "render-noborder", ms: now() - t1 });
+
+          const t2 = now();
+          const dataUrl = getSelectionPngDataUrl();
+          parts.push({ name: "toDataURL", ms: now() - t2 });
+
+          const t3 = now();
+          render();
+          parts.push({ name: "render-restore", ms: now() - t3 });
+
+          const t4 = now();
+          captureRegionPng(r.x, r.y, r.w, r.h, dataUrl)
+            .then(() => {
+              parts.push({ name: "invoke", ms: now() - t4 });
+              parts.push({ name: "total", ms: now() - t0 });
+              showTiming("复制", parts);
+            })
+            .catch((err) => {
+              parts.push({ name: "invoke", ms: now() - t4 });
+              parts.push({ name: "total", ms: now() - t0 });
+              showTiming("复制失败", parts);
+              console.error("复制选区失败", err);
+              sent = false;
+            });
+        } catch (err) {
+          parts.push({ name: "total", ms: now() - t0 });
+          showTiming("复制异常", parts);
+          console.error("复制选区异常", err);
+          sent = false;
+        }
+      });
+
+      document.getElementById("btn-pin").addEventListener("click", () => {
+        if (!selection || sent) return;
+        sent = true;
+        const r = toPhysical(selection);
+        const t0 = now();
+        const parts = [];
+        try {
+          const t1 = now();
+          render({ skipBorder: true, skipMask: true });
+          parts.push({ name: "render-noborder", ms: now() - t1 });
+
+          const t2 = now();
+          const dataUrl = getSelectionPngDataUrl();
+          parts.push({ name: "toDataURL", ms: now() - t2 });
+
+          const t3 = now();
+          render();
+          parts.push({ name: "render-restore", ms: now() - t3 });
+
+          const t4 = now();
+          pinScreenshotPng(r.x, r.y, r.w, r.h, dataUrl)
+            .then(() => {
+              parts.push({ name: "invoke", ms: now() - t4 });
+              parts.push({ name: "total", ms: now() - t0 });
+              showTiming("固定", parts);
+              hideScreenshotOverlay();
+            })
+            .catch((err) => {
+              parts.push({ name: "invoke", ms: now() - t4 });
+              parts.push({ name: "total", ms: now() - t0 });
+              showTiming("固定失败", parts);
+              console.error("固定截图失败", err);
+              sent = false;
+            });
+        } catch (err) {
+          parts.push({ name: "total", ms: now() - t0 });
+          showTiming("固定异常", parts);
+          console.error("固定截图异常", err);
+          sent = false;
+        }
+      });
+
+      document.getElementById("btn-ocr").addEventListener("click", () => {
+        if (!selection || sent) return;
+        sent = true;
+        const r = toPhysical(selection);
+        const t0 = now();
+        const parts = [];
+        try {
+          const t1 = now();
+          render({ skipBorder: true, skipMask: true });
+          parts.push({ name: "render-noborder", ms: now() - t1 });
+
+          const t2 = now();
+          const dataUrl = getSelectionPngDataUrl();
+          parts.push({ name: "toDataURL", ms: now() - t2 });
+
+          const t3 = now();
+          render();
+          parts.push({ name: "render-restore", ms: now() - t3 });
+
+          const t4 = now();
+          ocrScreenshot(r.x, r.y, r.w, r.h, dataUrl)
+            .then((text) => {
+              parts.push({ name: "invoke", ms: now() - t4 });
+              parts.push({ name: "total", ms: now() - t0 });
+              const preview = text ? (text.length > 30 ? text.slice(0, 30) + "..." : text) : "无文字";
+              showTiming(`OCR 已复制: ${preview}`, parts);
+              setTimeout(hideScreenshotOverlay, 900);
+            })
+            .catch((err) => {
+              parts.push({ name: "invoke", ms: now() - t4 });
+              parts.push({ name: "total", ms: now() - t0 });
+              showTiming("OCR 失败", parts);
+              console.error("OCR 识别失败", err);
+              sent = false;
+            });
+        } catch (err) {
+          parts.push({ name: "total", ms: now() - t0 });
+          showTiming("OCR 异常", parts);
+          console.error("OCR 识别异常", err);
+          sent = false;
+        }
+      });
+
+      document.getElementById("btn-translate").addEventListener("click", () => {
+        if (!selection || sent) return;
+        sent = true;
+        const r = toPhysical(selection);
+        const t0 = now();
+        const parts = [];
+        try {
+          const t1 = now();
+          render({ skipBorder: true, skipMask: true });
+          parts.push({ name: "render-noborder", ms: now() - t1 });
+
+          const t2 = now();
+          const dataUrl = getSelectionPngDataUrl();
+          parts.push({ name: "toDataURL", ms: now() - t2 });
+
+          const t3 = now();
+          render();
+          parts.push({ name: "render-restore", ms: now() - t3 });
+
+          const t4 = now();
+          // 先固定原始截图，再翻译，最后把译文盖到固定窗上
+          pinScreenshotPng(r.x, r.y, r.w, r.h, dataUrl)
+            .then((label) => {
+              parts.push({ name: "pin", ms: now() - t4 });
+              // 关闭截图编辑器，让固定窗口立刻显示出来
+              hideScreenshotOverlay();
+
+              const t5 = now();
+              return translateScreenshot(r.x, r.y, r.w, r.h, dataUrl).then((result) => ({
+                label,
+                result,
+                t5,
+              }));
+            })
+            .then(({ label, result, t5 }) => {
+              parts.push({ name: "translate", ms: now() - t5 });
+              const lines = result?.lines || [];
+              if (lines.length === 0) {
+                parts.push({ name: "total", ms: now() - t0 });
+                showTiming("未识别到文字", parts);
+                sent = false;
+                return;
+              }
+
+              const overlayLines = [];
+              for (const line of lines) {
+                const lx = r.x + line.x;
+                const ly = r.y + line.y;
+                const lw = line.w;
+                const lh = line.h;
+                const style = computeTranslatedTextStyle(line.translated, lx, ly, lw, lh);
+                overlayLines.push({
+                  x: line.x,
+                  y: line.y,
+                  w: line.w,
+                  h: line.h,
+                  text: line.translated,
+                  bg: style.bg,
+                  color: style.color,
+                  fontSize: style.fontSize,
+                });
+              }
+
+              const t6 = now();
+              return emitPinOverlay(label, r.w, r.h, overlayLines).then(() => {
+                parts.push({ name: "emit-overlay", ms: now() - t6 });
+                parts.push({ name: "total", ms: now() - t0 });
+                showTiming(`翻译完成: ${lines.length} 行`, parts);
+                sent = false;
+              });
+            })
+            .catch((err) => {
+              parts.push({ name: "invoke", ms: now() - t4 });
+              parts.push({ name: "total", ms: now() - t0 });
+              showTiming("翻译失败", parts);
+              console.error("截图翻译失败", err);
+              sent = false;
+            });
+        } catch (err) {
+          parts.push({ name: "total", ms: now() - t0 });
+          showTiming("翻译异常", parts);
+          console.error("截图翻译异常", err);
+          sent = false;
+        }
+      });
+
+      document.getElementById("btn-cancel").addEventListener("click", () => {
+        hideScreenshotOverlay();
+      });
+
+      function clearActiveTools() {
+        toolbar.querySelectorAll("[data-tool]").forEach((b) => b.classList.remove("active"));
+      }
+
+      function showToolPanel(tool) {
+        if (tool === "sticker") {
+          toolPanel.classList.add("hidden");
+          return;
+        }
+        if (tool === "brush" || tool === "arrow" || tool === "text") {
+          toolPanel.classList.remove("hidden");
+          updateSizeUI();
+        } else if (tool === "mosaic" || tool === "eraser") {
+          toolPanel.classList.remove("hidden");
+          updateSizeUI();
+        } else {
+          toolPanel.classList.add("hidden");
+        }
+      }
+
+      // ── 颜色面板交互 ──────────────────────────────────
+
+      toolPanel.querySelectorAll(".color-swatch[data-color]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          toolColor = btn.dataset.color;
+          toolPanel.querySelectorAll(".color-swatch").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+        });
+      });
+
+      btnCustomColor.addEventListener("click", () => {
+        colorPicker.click();
+      });
+
+      colorPicker.addEventListener("input", () => {
+        toolColor = colorPicker.value;
+        toolPanel.querySelectorAll(".color-swatch").forEach((b) => b.classList.remove("active"));
+        btnCustomColor.style.background = toolColor;
+        btnCustomColor.classList.add("active");
+      });
+
+      sizeSlider.addEventListener("input", () => {
+        if (!currentTool) return;
+        toolSizes[currentTool] = parseInt(sizeSlider.value, 10);
+        updateSizeUI();
+        updateCursor();
+      });
+
+      function updateSizeUI() {
+        if (!currentTool) return;
+        const size = toolSizes[currentTool];
+        sizeSlider.value = size;
+        sizeLabel.textContent = `大小: ${size}`;
+      }
+
+      function getToolSize() {
+        if (!currentTool) return 4;
+        return toolSizes[currentTool] * dpr();
+      }
+
+      function updateCursor() {
+        if (mode === "selecting") {
+          // 选区阶段用自定义白色十字准星（PNG cursor），避免系统黑色 crosshair 在暗色/灰色背景上看不见。
+          canvas.style.cursor = `url("${crosshairCursorUrl}") 10 10, crosshair`;
+          cursorPreview.style.display = "none";
+          return;
+        }
+        if (!currentTool) {
+          // 未选中工具时仍使用白色准星光标。
+          canvas.style.cursor = `url("${crosshairCursorUrl}") 10 10, crosshair`;
+          cursorPreview.style.display = "none";
+          return;
+        }
+        // 文字工具直接用系统 I-beam 光标，不显示圆形预览
+        if (currentTool === "text") {
+          canvas.style.cursor = "text";
+          cursorPreview.style.display = "none";
+          return;
+        }
+        // 贴图工具用 copy 光标提示粘贴图片
+        if (currentTool === "sticker") {
+          canvas.style.cursor = "copy";
+          cursorPreview.style.display = "none";
+          return;
+        }
+        canvas.style.cursor = "none";
+        cursorPreview.style.display = "block";
+        const size = toolSizes[currentTool];
+        cursorPreview.style.width = size + "px";
+        cursorPreview.style.height = size + "px";
+        cursorPreview.style.borderRadius = "50%";
+        cursorPreview.style.boxShadow = "none";
+        cursorPreview.style.background = currentTool === "eraser"
+          ? "rgba(255,255,255,0.25)"
+          : (currentTool === "brush" || currentTool === "arrow" ? toolColor : "transparent");
+        cursorPreview.style.border = currentTool === "mosaic"
+          ? "1px dashed rgba(255,255,255,0.6)"
+          : "1px solid rgba(255,255,255,0.4)";
+      }
+
+      function updateCursorPreview(x, y) {
+        if (mode !== "editing" || !currentTool) {
+          cursorPreview.style.display = "none";
+          return;
+        }
+        const size = toolSizes[currentTool];
+        cursorPreview.style.left = (x - size / 2) + "px";
+        cursorPreview.style.top = (y - size / 2) + "px";
+      }
+
+      // ── 状态切换 ──────────────────────────────────────
+
+      function enterSelecting() {
+        mode = "selecting";
+        selection = null;
+        currentTool = null;
+        drawObjects = [];
+        tempObject = null;
+        isDrawing = false;
+        clearActiveTools();
+        toolbar.classList.add("hidden");
+        toolPanel.classList.add("hidden");
+        cursorPreview.style.display = "none";
+        stopDashAnimation();
+        render();
+      }
+
+      function enterEditing(rect) {
+        mode = "editing";
+        selection = rect;
+        render();
+        // 先让 toolbar 参与布局才能拿到真实尺寸，再定位
+        toolbar.classList.remove("hidden");
+        positionToolbar(rect);
+        startDashAnimation();
+        updateCursor();
+      }
+
+      function isInsideSelection(px, py) {
+        if (!selection) return false;
+        const r = toPhysical(selection);
+        return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+      }
+
+      // 判断鼠标在选区上的操作手柄（基于 CSS 像素）
+      function getHandleAt(x, y) {
+        if (!selection) return "none";
+        const r = selection;
+        const h = HANDLE_SIZE_CSS;
+        const onLeft = Math.abs(x - r.x) <= h;
+        const onRight = Math.abs(x - (r.x + r.w)) <= h;
+        const onTop = Math.abs(y - r.y) <= h;
+        const onBottom = Math.abs(y - (r.y + r.h)) <= h;
+        const insideX = x >= r.x && x <= r.x + r.w;
+        const insideY = y >= r.y && y <= r.y + r.h;
+
+        if (onTop && onLeft) return "nw";
+        if (onTop && onRight) return "ne";
+        if (onBottom && onLeft) return "sw";
+        if (onBottom && onRight) return "se";
+        if (onTop && insideX) return "n";
+        if (onBottom && insideX) return "s";
+        if (onLeft && insideY) return "w";
+        if (onRight && insideY) return "e";
+        if (insideX && insideY) return "move";
+        return "none";
+      }
+
+      function updateCursorByHandle(handle) {
+        if (handle === "none") {
+          // 编辑态未悬停手柄时，继续使用白色准星光标，避免系统黑色 crosshair 在暗色背景看不清。
+          canvas.style.cursor = `url("${crosshairCursorUrl}") 10 10, crosshair`;
+          return;
+        }
+        const cursors = {
+          n: "ns-resize",
+          s: "ns-resize",
+          e: "ew-resize",
+          w: "ew-resize",
+          ne: "nesw-resize",
+          nw: "nwse-resize",
+          se: "nwse-resize",
+          sw: "nesw-resize",
+          move: "move",
+        };
+        canvas.style.cursor = cursors[handle] || "default";
+      }
+
+      function updateSelectionByDrag(x, y) {
+        if (!dragStart || !selection) return;
+        const dx = x - dragStart.x;
+        const dy = y - dragStart.y;
+        const r = dragStart.rect;
+        let nx = r.x, ny = r.y, nw = r.w, nh = r.h;
+
+        switch (resizeHandle) {
+          case "move":
+            nx = r.x + dx;
+            ny = r.y + dy;
+            break;
+          case "e":
+            nw = Math.max(3, r.w + dx);
+            break;
+          case "w":
+            nw = Math.max(3, r.w - dx);
+            nx = r.x + (r.w - nw);
+            break;
+          case "s":
+            nh = Math.max(3, r.h + dy);
+            break;
+          case "n":
+            nh = Math.max(3, r.h - dy);
+            ny = r.y + (r.h - nh);
+            break;
+          case "se":
+            nw = Math.max(3, r.w + dx);
+            nh = Math.max(3, r.h + dy);
+            break;
+          case "sw":
+            nw = Math.max(3, r.w - dx);
+            nx = r.x + (r.w - nw);
+            nh = Math.max(3, r.h + dy);
+            break;
+          case "ne":
+            nw = Math.max(3, r.w + dx);
+            nh = Math.max(3, r.h - dy);
+            ny = r.y + (r.h - nh);
+            break;
+          case "nw":
+            nw = Math.max(3, r.w - dx);
+            nx = r.x + (r.w - nw);
+            nh = Math.max(3, r.h - dy);
+            ny = r.y + (r.h - nh);
+            break;
+        }
+
+        // clamp 到屏幕内
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        if (nx < 0) { nx = 0; }
+        if (ny < 0) { ny = 0; }
+        if (nx + nw > vw) { nx = vw - nw; }
+        if (ny + nh > vh) { ny = vh - nh; }
+        if (nw < 3) nw = 3;
+        if (nh < 3) nh = 3;
+
+        selection = { x: nx, y: ny, w: nw, h: nh };
+      }
+
       // ── 绘制 ──────────────────────────────────────────
 
-      /** 暗色蒙版（初始态 + 无选区时） */
-      function drawDimmed() {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(screenshot, 0, 0);
-        ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      function dpr() {
+        return window.devicePixelRatio || 1;
       }
 
-      /** 选区绘制：选区外暗 + 选区内亮。坐标全用 CSS 像素 * DPR 换算到 canvas 内部像素。 */
-      function drawSelection() {
-        const dpr = window.devicePixelRatio || 1;
-        const r = norm(startX, startY, endX, endY);
-        // 转 canvas 内部像素
-        const px = r.x * dpr;
-        const py = r.y * dpr;
-        const pw = r.w * dpr;
-        const ph = r.h * dpr;
-
+      function render(opts = {}) {
+        if (!screenshot) return;
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(screenshot, 0, 0);
 
-        ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
-        ctx.fillRect(0, 0, canvas.width, py);
-        ctx.fillRect(0, py + ph, canvas.width, canvas.height - py - ph);
-        ctx.fillRect(0, py, px, ph);
-        ctx.fillRect(px + pw, py, canvas.width - px - pw, ph);
+        const rect = mode === "selecting" ? norm(startX, startY, endX, endY) : selection;
+        const hasRect = rect && rect.w >= 1 && rect.h >= 1;
 
-        ctx.strokeStyle = "#4a9eff";
-        ctx.lineWidth = 2 * dpr;
-        ctx.setLineDash([6 * dpr, 3 * dpr]);
-        ctx.strokeRect(px, py, pw, ph);
-        ctx.setLineDash([]);
+        // 先绘制编辑对象（在整图上，但被后面的选区蒙版自然限制在选区内显示）
+        // 为了把编辑内容限制在选区内，设置 clip
+        if (hasRect) {
+          const r = toPhysical(rect);
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(r.x, r.y, r.w, r.h);
+          ctx.clip();
+          for (let i = 0; i < drawObjects.length; i++) {
+            const obj = drawObjects[i];
+            if (obj.type === "sticker") {
+              obj.active = i === activeStickerIndex && !opts.skipBorder;
+            }
+            drawObject(ctx, obj);
+          }
+          if (tempObject) {
+            drawObject(ctx, tempObject);
+          }
+          ctx.restore();
+        }
 
-        // size-hint 显示物理像素尺寸（用户直觉感知的截图尺寸就是物理像素）
-        sizeHint.textContent = `${Math.round(pw)} × ${Math.round(ph)}`;
-        sizeHint.style.display = "block";
-        sizeHint.style.left = (r.x + 4) + "px";
-        sizeHint.style.top = (r.y > 24 ? r.y - 22 : r.y + 4) + "px";
+        if (!opts.skipMask) {
+          if (!hasRect) {
+            // 无选区：整屏暗色蒙版
+            ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+          } else {
+            const r = toPhysical(rect);
+            // 选区外暗色蒙版
+            ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
+            ctx.fillRect(0, 0, canvas.width, r.y);
+            ctx.fillRect(0, r.y + r.h, canvas.width, canvas.height - r.y - r.h);
+            ctx.fillRect(0, r.y, r.x, r.h);
+            ctx.fillRect(r.x + r.w, r.y, canvas.width - r.x - r.w, r.h);
+          }
+        }
+
+        // 选区边框：编辑态使用虚线动画，选择态使用静态虚线
+        if (!opts.skipBorder && hasRect) {
+          const r = toPhysical(rect);
+          ctx.save();
+          ctx.strokeStyle = "#4a9eff";
+          ctx.lineWidth = 2 * dpr();
+          ctx.setLineDash([6 * dpr(), 3 * dpr()]);
+          if (mode === "editing") {
+            ctx.lineDashOffset = -dashOffset;
+          }
+          ctx.strokeRect(r.x, r.y, r.w, r.h);
+          ctx.restore();
+        }
+
+        // size-hint 显示物理像素尺寸
+        if (hasRect) {
+          const r = toPhysical(rect);
+          sizeHint.textContent = `${Math.round(r.w)} × ${Math.round(r.h)}`;
+          sizeHint.style.display = "block";
+          sizeHint.style.left = (rect.x + 4) + "px";
+          sizeHint.style.top = (rect.y > 24 ? rect.y - 22 : rect.y + 4) + "px";
+        } else {
+          sizeHint.style.display = "none";
+        }
       }
 
-      // ── 工具 ──────────────────────────────────────────
+      function drawObject(ctx, obj) {
+        if (obj.type === "brush" || obj.type === "eraser") {
+          if (obj.points.length < 1) return;
+          ctx.beginPath();
+          ctx.moveTo(obj.points[0].x, obj.points[0].y);
+          for (let i = 1; i < obj.points.length; i++) {
+            ctx.lineTo(obj.points[i].x, obj.points[i].y);
+          }
+          ctx.strokeStyle = obj.type === "eraser" ? "#ffffff" : obj.color;
+          ctx.lineWidth = obj.size;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.stroke();
+        } else if (obj.type === "mosaic") {
+          for (const p of obj.points) {
+            drawMosaicBlock(ctx, p.x, p.y, obj.size);
+          }
+        } else if (obj.type === "arrow") {
+          drawArrow(ctx, obj.start, obj.end, obj.color, obj.size);
+        } else if (obj.type === "text") {
+          ctx.font = `normal ${obj.size}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+          ctx.fillStyle = obj.color;
+          ctx.textBaseline = obj.baseline || "top";
+          ctx.fillText(obj.text, obj.x, obj.y);
+        } else if (obj.type === "translated_text") {
+          ctx.save();
+          ctx.fillStyle = obj.bg;
+          ctx.fillRect(obj.x, obj.y, obj.w, obj.h);
+          ctx.font = `normal ${obj.fontSize}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+          ctx.fillStyle = obj.color;
+          ctx.textBaseline = "middle";
+          ctx.textAlign = "center";
+          ctx.fillText(obj.text, obj.x + obj.w / 2, obj.y + obj.h / 2);
+          ctx.restore();
+        } else if (obj.type === "sticker") {
+          if (obj.img && obj.img.complete && obj.img.naturalWidth > 0) {
+            ctx.drawImage(obj.img, obj.x, obj.y, obj.w, obj.h);
+          }
+          // 选中贴图时绘制虚线边框和手柄
+          if (obj.active) {
+            ctx.save();
+            ctx.strokeStyle = "#4a9eff";
+            ctx.lineWidth = 1 * dpr();
+            ctx.setLineDash([4 * dpr(), 2 * dpr()]);
+            ctx.strokeRect(obj.x, obj.y, obj.w, obj.h);
+            const hs = 6 * dpr();
+            ctx.setLineDash([]);
+            ctx.fillStyle = "#4a9eff";
+            // 四个角手柄
+            ctx.fillRect(obj.x - hs / 2, obj.y - hs / 2, hs, hs);
+            ctx.fillRect(obj.x + obj.w - hs / 2, obj.y - hs / 2, hs, hs);
+            ctx.fillRect(obj.x - hs / 2, obj.y + obj.h - hs / 2, hs, hs);
+            ctx.fillRect(obj.x + obj.w - hs / 2, obj.y + obj.h - hs / 2, hs, hs);
+            ctx.restore();
+          }
+        }
+      }
 
-      function norm(x1, y1, x2, y2) {
+      function drawMosaicBlock(ctx, cx, cy, size) {
+        if (!originalCanvas) return;
+        const half = size / 2;
+        const srcSize = Math.max(2, Math.floor(size / 6));
+        const sx = Math.max(0, Math.min(originalCanvas.width - srcSize, Math.round(cx - srcSize / 2)));
+        const sy = Math.max(0, Math.min(originalCanvas.height - srcSize, Math.round(cy - srcSize / 2)));
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(originalCanvas, sx, sy, srcSize, srcSize, cx - half, cy - half, size, size);
+        ctx.imageSmoothingEnabled = true;
+      }
+
+      function drawArrow(ctx, start, end, color, size) {
+        const dx = end.x - start.x;
+        const dy = end.y - start.y;
+        const angle = Math.atan2(dy, dx);
+        const len = Math.hypot(dx, dy);
+        if (len < 1) return;
+
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = size;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+
+        // 箭头头部参数
+        const headLen = Math.max(size * 3, 10);
+        const headAngle = Math.PI / 6;
+        // 箭头底部中心到箭尖的距离
+        const baseInset = headLen * Math.cos(headAngle);
+
+        // 线条终点改为箭头底部中心，避免 round 线帽超出箭尖
+        const shaftEndX = end.x - baseInset * Math.cos(angle);
+        const shaftEndY = end.y - baseInset * Math.sin(angle);
+
+        ctx.beginPath();
+        ctx.moveTo(start.x, start.y);
+        ctx.lineTo(shaftEndX, shaftEndY);
+        ctx.stroke();
+
+        // 箭头头部
+        ctx.beginPath();
+        ctx.moveTo(end.x, end.y);
+        ctx.lineTo(
+          end.x - headLen * Math.cos(angle - headAngle),
+          end.y - headLen * Math.sin(angle - headAngle)
+        );
+        ctx.lineTo(
+          end.x - headLen * Math.cos(angle + headAngle),
+          end.y - headLen * Math.sin(angle + headAngle)
+        );
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // 根据译文和原文字区域，计算背景色、文字色、字号
+      function computeTranslatedTextStyle(text, x, y, w, h) {
+        if (!originalCanvas) {
+          return { bg: "rgba(0, 0, 0, 0.85)", color: "#ffffff", fontSize: Math.max(8, h * 0.7) };
+        }
+        const sampleCtx = originalCanvas.getContext("2d");
+        const sx = Math.max(0, Math.min(originalCanvas.width - 1, Math.round(x)));
+        const sy = Math.max(0, Math.min(originalCanvas.height - 1, Math.round(y)));
+        const sw = Math.max(1, Math.min(originalCanvas.width - sx, Math.round(w)));
+        const sh = Math.max(1, Math.min(originalCanvas.height - sy, Math.round(h)));
+        const imageData = sampleCtx.getImageData(sx, sy, sw, sh);
+        const data = imageData.data;
+        let r = 0, g = 0, b = 0, count = 0;
+        // 每隔 4 个像素采样，降低开销
+        for (let i = 0; i < data.length; i += 16) {
+          r += data[i];
+          g += data[i + 1];
+          b += data[i + 2];
+          count++;
+        }
+        if (count === 0) count = 1;
+        r = Math.round(r / count);
+        g = Math.round(g / count);
+        b = Math.round(b / count);
+        const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+        // 背景使用原区域平均色并加不透明层，文字使用高对比色
+        const bg = `rgba(${r}, ${g}, ${b}, 0.95)`;
+        const color = luminance > 128 ? "#000000" : "#ffffff";
+
+        // 字号按区域高度 1:1 起步（Canvas 字体实际字形高度约为 fontSize 的 70%，
+        // 不会顶满背景框），若译文宽度超出则等比缩小。
+        let fontSize = Math.max(8, h);
+        ctx.font = `normal ${fontSize}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+        let metrics = ctx.measureText(text);
+        const maxWidth = Math.max(1, w * 0.92);
+        while (metrics.width > maxWidth && fontSize > 8) {
+          fontSize -= 1;
+          ctx.font = `normal ${fontSize}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+          metrics = ctx.measureText(text);
+        }
+        return { bg, color, fontSize };
+      }
+
+      function eraseObjectsByStroke(eraserObj) {
+        if (!eraserObj.points.length) return;
+        const strokeBox = boundingBox(eraserObj.points, eraserObj.size);
+        drawObjects = drawObjects.filter((obj) => {
+          const box = objectBoundingBox(obj);
+          if (!box) return true;
+          return !rectsIntersect(strokeBox, box);
+        });
+      }
+
+      function boundingBox(points, padding) {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const p of points) {
+          minX = Math.min(minX, p.x);
+          minY = Math.min(minY, p.y);
+          maxX = Math.max(maxX, p.x);
+          maxY = Math.max(maxY, p.y);
+        }
+        const half = padding / 2;
+        return { x: minX - half, y: minY - half, w: maxX - minX + padding, h: maxY - minY + padding };
+      }
+
+      function objectBoundingBox(obj) {
+        if (obj.type === "brush" || obj.type === "eraser" || obj.type === "mosaic") {
+          return boundingBox(obj.points, obj.size);
+        } else if (obj.type === "arrow") {
+          return boundingBox([obj.start, obj.end], obj.size * 3);
+        } else if (obj.type === "text") {
+          ctx.font = `normal ${obj.size}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+          const metrics = ctx.measureText(obj.text);
+          if (obj.baseline === "alphabetic") {
+            const ascent = metrics.fontBoundingBoxAscent || obj.size;
+            const descent = metrics.fontBoundingBoxDescent || 0;
+            return { x: obj.x, y: obj.y - ascent, w: metrics.width, h: ascent + descent };
+          }
+          return { x: obj.x, y: obj.y, w: metrics.width, h: obj.size };
+        } else if (obj.type === "sticker") {
+          return { x: obj.x, y: obj.y, w: obj.w, h: obj.h };
+        }
+        return null;
+      }
+
+      function rectsIntersect(a, b) {
+        return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+      }
+
+      // ── 贴图工具 ──────────────────────────────────────
+
+      async function pasteStickerAt(cssX, cssY) {
+        try {
+          const pngBytes = await readClipboardImage();
+          if (!pngBytes || pngBytes.length === 0) {
+            errorHint.textContent = "剪贴板中没有图片";
+            errorHint.style.display = "block";
+            setTimeout(() => { errorHint.style.display = "none"; }, 1500);
+            return;
+          }
+          const blob = new Blob([new Uint8Array(pngBytes)], { type: "image/png" });
+          const url = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            URL.revokeObjectURL(url);
+            const scale = dpr();
+            // 默认贴图宽度 160 CSS 像素，保持宽高比
+            const cssW = 160;
+            const ratio = img.naturalHeight / img.naturalWidth || 1;
+            const cssH = cssW * ratio;
+            const x = cssX * scale - (cssW * scale) / 2;
+            const y = cssY * scale - (cssH * scale) / 2;
+            drawObjects.push({
+              type: "sticker",
+              img,
+              x,
+              y,
+              w: cssW * scale,
+              h: cssH * scale,
+              active: false,
+            });
+            activeStickerIndex = drawObjects.length - 1;
+            // 粘贴完成后退出贴图工具，方便立即拖拽/缩放新贴图
+            currentTool = null;
+            clearActiveTools();
+            toolPanel.classList.add("hidden");
+            render();
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(url);
+            console.error("贴图图片加载失败");
+          };
+          img.src = url;
+        } catch (err) {
+          console.error("读取剪贴板图片失败", err);
+          errorHint.textContent = "读取剪贴板图片失败";
+          errorHint.style.display = "block";
+          setTimeout(() => { errorHint.style.display = "none"; }, 1500);
+        }
+      }
+
+      function getStickerAt(cssX, cssY) {
+        const scale = dpr();
+        // 手柄感应区用 CSS 像素，更易于操作
+        const hsCss = 8;
+        // 逆序优先选中后添加的贴图
+        for (let i = drawObjects.length - 1; i >= 0; i--) {
+          const obj = drawObjects[i];
+          if (obj.type !== "sticker") continue;
+          const ox = obj.x / scale;
+          const oy = obj.y / scale;
+          const ow = obj.w / scale;
+          const oh = obj.h / scale;
+          // 角点手柄
+          if (Math.abs(cssX - ox) <= hsCss && Math.abs(cssY - oy) <= hsCss) {
+            return { index: i, handle: "nw" };
+          }
+          if (Math.abs(cssX - (ox + ow)) <= hsCss && Math.abs(cssY - oy) <= hsCss) {
+            return { index: i, handle: "ne" };
+          }
+          if (Math.abs(cssX - ox) <= hsCss && Math.abs(cssY - (oy + oh)) <= hsCss) {
+            return { index: i, handle: "sw" };
+          }
+          if (Math.abs(cssX - (ox + ow)) <= hsCss && Math.abs(cssY - (oy + oh)) <= hsCss) {
+            return { index: i, handle: "se" };
+          }
+          // 贴图内部：移动
+          if (cssX >= ox && cssX <= ox + ow && cssY >= oy && cssY <= oy + oh) {
+            return { index: i, handle: "move" };
+          }
+        }
+        return { index: -1, handle: "none" };
+      }
+
+      function updateStickerByDrag(cssX, cssY) {
+        if (!stickerDragStart || activeStickerIndex < 0) return;
+        const obj = drawObjects[activeStickerIndex];
+        if (!obj || obj.type !== "sticker") return;
+        const dx = (cssX - stickerDragStart.x) * dpr();
+        const dy = (cssY - stickerDragStart.y) * dpr();
+        const start = stickerDragStart.obj;
+
+        switch (resizeHandle) {
+          case "move":
+            obj.x = start.x + dx;
+            obj.y = start.y + dy;
+            break;
+          case "se": {
+            const nw = Math.max(20, start.w + dx);
+            const ratio = start.h / start.w;
+            obj.w = nw;
+            obj.h = nw * ratio;
+            break;
+          }
+          case "ne": {
+            const nw = Math.max(20, start.w + dx);
+            const ratio = start.h / start.w;
+            obj.w = nw;
+            obj.h = nw * ratio;
+            obj.y = start.y + start.h - obj.h;
+            break;
+          }
+          case "sw": {
+            const nw = Math.max(20, start.w - dx);
+            const ratio = start.h / start.w;
+            obj.w = nw;
+            obj.h = nw * ratio;
+            obj.x = start.x + start.w - obj.w;
+            break;
+          }
+          case "nw": {
+            const nw = Math.max(20, start.w - dx);
+            const ratio = start.h / start.w;
+            obj.w = nw;
+            obj.h = nw * ratio;
+            obj.x = start.x + start.w - obj.w;
+            obj.y = start.y + start.h - obj.h;
+            break;
+          }
+        }
+      }
+
+      function resizeActiveSticker(delta) {
+        if (activeStickerIndex < 0) return;
+        const obj = drawObjects[activeStickerIndex];
+        if (!obj || obj.type !== "sticker") return;
+        const step = delta > 0 ? 0.9 : 1.1;
+        const nw = Math.max(20, obj.w * step);
+        const ratio = obj.h / obj.w;
+        obj.w = nw;
+        obj.h = nw * ratio;
+        render();
+      }
+
+      // ── 文字工具 ──────────────────────────────────────
+
+      function createTextInput(cssX, cssY) {
+        if (activeTextInput) {
+          activeTextInput.focus();
+          return;
+        }
+        const el = document.createElement("div");
+        el.contentEditable = "true";
+        el.className = "screenshot-text-input";
+        el.style.left = cssX + "px";
+        el.style.top = cssY + "px";
+        el.style.color = toolColor;
+        el.style.fontSize = toolSizes.text + "px";
+        document.body.appendChild(el);
+        activeTextInput = el;
+
+        // 延迟 focus，避免 WebView2 下同步 focus 被吞掉
+        requestAnimationFrame(() => {
+          el.focus();
+          // 把光标定位到开头
+          const range = document.createRange();
+          range.setStart(el, 0);
+          range.collapse(true);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        });
+
+        function getText() {
+          return el.innerText.replace(/\n$/, "").trim();
+        }
+
+        function finish() {
+          const text = getText();
+          if (text) {
+            const size = toolSizes.text * dpr();
+            const inputRect = el.getBoundingClientRect();
+            // 在文字开头插入一个 0x0 的内联元素，vertical-align:baseline，
+            // 它的顶部就是输入框里文字的真实基线位置。
+            const span = document.createElement("span");
+            span.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline;";
+            el.insertBefore(span, el.firstChild);
+            const baselineY = span.getBoundingClientRect().top;
+            el.removeChild(span);
+            drawObjects.push({
+              type: "text",
+              text,
+              x: inputRect.left * dpr(),
+              y: baselineY * dpr(),
+              color: toolColor,
+              size,
+              baseline: "alphabetic",
+            });
+          }
+          if (el.parentNode) el.parentNode.removeChild(el);
+          activeTextInput = null;
+          render();
+        }
+
+        el.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.stopPropagation();
+            finish();
+          }
+        });
+        el.addEventListener("blur", finish);
+      }
+
+      // ── 工具栏定位与动画 ──────────────────────────────
+
+      function positionToolbar(rect) {
+        const cssW = toolbar.offsetWidth || 260;
+        const cssH = toolbar.offsetHeight || 44;
+        let top = rect.y + rect.h + 8;
+        let left = rect.x + rect.w / 2 - cssW / 2;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+
+        // 水平方向：优先居中，必要时贴边
+        if (left < 8) left = 8;
+        if (left + cssW > vw - 8) left = vw - cssW - 8;
+
+        // 垂直方向：先放选区下方，放不下则放上方；再放不下就放进选区顶部
+        if (top + cssH > vh - 8) {
+          top = rect.y - cssH - 8;
+        }
+        if (top < 8 || top + cssH > vh - 8) {
+          top = rect.y + 8;
+          // 放进选区时，水平也尽量限制在选区范围内
+          if (left < rect.x + 8) left = rect.x + 8;
+          if (left + cssW > rect.x + rect.w - 8) left = rect.x + rect.w - cssW - 8;
+          if (left < 8) left = 8;
+          if (left + cssW > vw - 8) left = vw - cssW - 8;
+        }
+
+        toolbar.style.left = left + "px";
+        toolbar.style.top = top + "px";
+
+        // 颜色面板紧随其后；若下方放不下则放到工具栏上方
+        const panelW = toolPanel.offsetWidth || 220;
+        const panelH = toolPanel.offsetHeight || 120;
+        let panelLeft = left + cssW / 2 - panelW / 2;
+        if (panelLeft < 8) panelLeft = 8;
+        if (panelLeft + panelW > vw - 8) panelLeft = vw - panelW - 8;
+        let panelTop = top + cssH + 6;
+        if (panelTop + panelH > vh - 8) {
+          panelTop = top - panelH - 6;
+          if (panelTop < 8) panelTop = 8;
+        }
+        toolPanel.style.left = panelLeft + "px";
+        toolPanel.style.top = panelTop + "px";
+      }
+
+      function startDashAnimation() {
+        stopDashAnimation();
+        const step = () => {
+          dashOffset += 1 * dpr();
+          if (dashOffset > 18 * dpr()) dashOffset = 0;
+          render();
+          dashRaf = requestAnimationFrame(step);
+        };
+        dashRaf = requestAnimationFrame(step);
+      }
+
+      function stopDashAnimation() {
+        if (dashRaf) {
+          cancelAnimationFrame(dashRaf);
+          dashRaf = null;
+        }
+        dashOffset = 0;
+      }
+
+      function toPhysical(rect) {
+        const scale = dpr();
         return {
-          x: Math.min(x1, x2), y: Math.min(y1, y2),
-          w: Math.abs(x2 - x1), h: Math.abs(y2 - y1),
+          x: Math.round(rect.x * scale),
+          y: Math.round(rect.y * scale),
+          w: Math.round(rect.w * scale),
+          h: Math.round(rect.h * scale),
         };
       }
 
-      /** 把选区（CSS 像素）转成物理像素后回传后端 —— 只发 4 个整数，裁剪在后端做。 */
-      function sendSelection(rect) {
-        const dpr = window.devicePixelRatio || 1;
-        const x = Math.round(rect.x * dpr);
-        const y = Math.round(rect.y * dpr);
-        const w = Math.round(rect.w * dpr);
-        const h = Math.round(rect.h * dpr);
-        captureRegion(x, y, w, h).catch((e) => {
-          console.error("capture_region 失败", e);
-          errorHint.textContent = "截图保存失败：" + e;
-          errorHint.style.display = "block";
-          sent = false; // 允许用户重试
-        });
+      function norm(x1, y1, x2, y2) {
+        return {
+          x: Math.min(x1, x2),
+          y: Math.min(y1, y2),
+          w: Math.abs(x2 - x1),
+          h: Math.abs(y2 - y1),
+        };
       }
     </script>
   </body>

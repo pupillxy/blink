@@ -4,10 +4,11 @@
 //! 接 async lane。第三方插件目录(%APPDATA%\blink\plugins)、permissions、热重载等后续。
 
 mod action;
+mod builtin;
 mod engine;
 mod manifest;
 mod process;
-mod protocol;
+pub mod protocol;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,18 +59,41 @@ pub trait PluginSettingResolver: Send + Sync {
 
 /// builtin 插件根目录。
 /// - debug:仓库内 `plugins/builtin`(开发期直接用 target 下编译出的插件 exe)。
-/// - release:app 资源目录下的 `plugins/builtin`。
+/// - release:优先 app 资源目录下的 `plugins/builtin`；若不存在，向上查找包含
+///   `plugins/builtin` 的项目根目录（便于直接运行 `target/release/blink.exe` 测试）。
 fn builtin_plugins_dir(app: &AppHandle) -> PathBuf {
-    if cfg!(debug_assertions) {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let candidates = if cfg!(debug_assertions) {
+        vec![PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("plugins")
-            .join("builtin")
+            .join("builtin")]
     } else {
-        app.path()
-            .resource_dir()
-            .map(|d| d.join("plugins").join("builtin"))
-            .unwrap_or_else(|_| PathBuf::from("plugins").join("builtin"))
-    }
+        let mut c = Vec::new();
+        if let Ok(resource) = app.path().resource_dir() {
+            c.push(resource.join("plugins").join("builtin"));
+        }
+        // 从当前可执行文件向上寻找项目根目录（target/release/blink.exe → 仓库根）
+        if let Ok(mut dir) = std::env::current_exe().map(|p| p.parent().map(PathBuf::from).unwrap_or_default()) {
+            while dir.as_os_str() != "" {
+                let candidate = dir.join("plugins").join("builtin");
+                if candidate.is_dir() {
+                    c.push(candidate);
+                    break;
+                }
+                if !dir.pop() {
+                    break;
+                }
+            }
+        }
+        if c.is_empty() {
+            c.push(PathBuf::from("plugins").join("builtin"));
+        }
+        c
+    };
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_dir())
+        .unwrap_or_else(|| PathBuf::from("plugins").join("builtin"))
 }
 
 /// 加载所有 builtin 插件:扫描 `<dir>/*/manifest.json` → 解析 → 过滤 query 能力。

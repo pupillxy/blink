@@ -108,6 +108,12 @@ pub fn write_bgra_to_clipboard(pixels: &[u8], width: u32, height: u32) -> Result
     windows::write_bgra_to_clipboard(pixels, width, height)
 }
 
+/// 把 base64 编码的 PNG 图片写入系统剪贴板（CF_DIB 格式）。
+#[cfg(target_os = "windows")]
+pub fn write_png_to_clipboard(base64: &str, width: u32, height: u32) -> Result<(), String> {
+    windows::write_png_to_clipboard(base64, width, height)
+}
+
 /// 读当前剪贴板文本（0.9.7 read_clipboard Capability）。
 ///
 /// 返回 `Some(text)` = 文本剪贴板；`None` = 空/非文本（图片/文件列表）。
@@ -115,6 +121,14 @@ pub fn write_bgra_to_clipboard(pixels: &[u8], width: u32, height: u32) -> Result
 #[cfg(target_os = "windows")]
 pub fn read_current_text() -> Option<String> {
     windows::read_current_text()
+}
+
+/// 读当前剪贴板图片（0.9.8 截图贴图功能）。
+///
+/// 返回 PNG 编码的字节数组；非图片/空剪贴板返回 None。
+#[cfg(target_os = "windows")]
+pub fn read_current_image() -> Option<Vec<u8>> {
+    windows::read_clipboard_image()
 }
 
 /// 把文本写入系统剪贴板（CF_UNICODETEXT 格式）（0.9.7 write_clipboard Capability）。

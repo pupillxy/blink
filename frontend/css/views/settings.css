@@ -830,14 +830,11 @@ input[type="number"]::-webkit-outer-spin-button {
   opacity: var(--opacity-faint);
 }
 
-.action-list-row .action-kbd {
+.action-list-row .chord-key-input {
   flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 10px;
-  min-width: 72px;
-  justify-content: center;
+  width: 72px;
+  padding: 4px 6px;
+  text-align: center;
   background: var(--bg-sidebar);
   border: 1px solid var(--surface);
   border-radius: var(--radius-md);
@@ -845,8 +842,21 @@ input[type="number"]::-webkit-outer-spin-button {
   font-size: var(--text-base);
   color: var(--text);
   line-height: var(--leading-none);
+  text-transform: uppercase;
   /* 键帽立体感 */
   box-shadow: 0 1px 0 var(--surface-2);
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.action-list-row .chord-key-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-weak);
+}
+
+.action-list-row .chord-key-input.is-invalid {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-weak);
 }
 
 .action-list-row .action-info {

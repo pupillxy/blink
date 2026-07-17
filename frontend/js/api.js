@@ -55,12 +55,12 @@ export function copyToClipboard(text) {
   return invoke("copy_to_clipboard", { text });
 }
 
-/** 触发 Chord 动作（0.8.5 §六）——key 为字母（a/q/c），后端按 key 分派到 ChordRegistry。 */
-export function triggerChord(key) {
-  return invoke("trigger_chord", { key });
+/** 触发 Chord 动作（0.8.5 §六）——binding 为完整组合键对象，后端按绑定分派到 ChordRegistry。 */
+export function triggerChord(binding) {
+  return invoke("trigger_chord", { binding });
 }
 
-/** 列出已注册的 Chord 动作（0.8.5 §六 增强菜单渲染用）。每条：{ id, key, label, surface }。 */
+/** 列出已注册的 Chord 动作（0.8.5 §六 增强菜单渲染用）。每条：{ id, binding, label, surface }。 */
 export function listChordActions() {
   return invoke("list_chord_actions");
 }
@@ -100,7 +100,52 @@ export function captureRegion(x, y, w, h) {
   return invoke("capture_region", { x, y, w, h });
 }
 
+/** 确认带编辑的截图选区：前端 canvas 完成画笔/马赛克等编辑后，传 RGBA 像素直写剪贴板。 */
+export function captureRegionRgba(x, y, w, h, rgba) {
+  return invoke("capture_region_rgba", { x, y, w, h, rgba });
+}
+
+/** 确认带编辑的截图选区：前端已编码为 PNG data URL(base64)，后端解码后写入剪贴板。 */
+export function captureRegionPng(x, y, w, h, base64) {
+  return invoke("capture_region_png", { x, y, w, h, base64 });
+}
+
 /** 隐藏截图覆盖窗（ESC 取消调）。 */
 export function hideScreenshotOverlay() {
   return invoke("hide_screenshot_overlay");
+}
+
+/** 截图 overlay 前端完成加载并渲染后通知后端显示窗口。 */
+export function screenshotOverlayReady() {
+  return invoke("screenshot_overlay_ready");
+}
+
+/** 读取剪贴板图片，返回 PNG 字节数组（供截图贴图功能使用）。 */
+export function readClipboardImage() {
+  return invoke("read_clipboard_image");
+}
+
+/** 固定截图选区：创建置顶浮动窗口。 */
+export function pinScreenshot(x, y, w, h, rgba) {
+  return invoke("pin_screenshot", { x, y, w, h, rgba });
+}
+
+/** 固定截图选区：前端已编码为 PNG data URL(base64)，直接传给浮动窗口显示。 */
+export function pinScreenshotPng(x, y, w, h, base64) {
+  return invoke("pin_screenshot_png", { x, y, w, h, base64 });
+}
+
+/** 对截图选区进行 OCR 识别，并把识别到的文字写入剪贴板。 */
+export function ocrScreenshot(x, y, w, h, base64) {
+  return invoke("ocr_screenshot", { x, y, w, h, base64 });
+}
+
+/** 截图翻译：识别选区文字并逐行翻译，返回原文/译文/坐标框。 */
+export function translateScreenshot(x, y, w, h, base64) {
+  return invoke("translate_screenshot", { x, y, w, h, base64 });
+}
+
+/** 向指定固定窗口发送翻译文本覆盖层数据。 */
+export function emitPinOverlay(label, width, height, lines) {
+  return invoke("emit_pin_overlay", { label, width, height, lines });
 }

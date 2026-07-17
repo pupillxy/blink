@@ -122,6 +122,16 @@ pub fn is_recording() -> bool {
     get_recorder().recording.load(Ordering::Acquire)
 }
 
+/// 当前是否正按住指定修饰键(归一化后的名字,如 `"alt"` / `"ctrl"`)。
+pub fn has_modifier(name: &str) -> bool {
+    let state = get_recorder();
+    state
+        .pressed_modifiers
+        .lock()
+        .map(|mods| mods.iter().any(|m| m == name))
+        .unwrap_or(false)
+}
+
 /// 喂入一个语义事件(供平台事件源调用)。
 ///
 /// 状态机语义:

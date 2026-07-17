@@ -358,6 +358,167 @@ pub fn write_bgra_to_clipboard(pixels: &[u8], width: u32, height: u32) -> Result
     Ok(())
 }
 
+/// 从剪贴板读取图片（CF_DIB），返回 PNG 编码的字节数组。
+///
+/// 支持 24/32 位 DIB，自动处理 bottom-up/top-down 行序和 BGR→RGBA 转换。
+/// 读不到图片或非 DIB 格式时返回 None。
+pub fn read_clipboard_image() -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_DIB;
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            tracing::trace!("read_clipboard_image: OpenClipboard 失败");
+            return None;
+        }
+        let mut result: Option<Vec<u8>> = None;
+        if let Ok(handle) = GetClipboardData(CF_DIB.0.into()) {
+            let hg = HGLOBAL(handle.0 as _);
+            let ptr = GlobalLock(hg);
+            if !ptr.is_null() {
+                result = dib_to_png(ptr);
+                let _ = GlobalUnlock(hg);
+            }
+        }
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+unsafe fn dib_to_png(ptr: *mut std::ffi::c_void) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
+
+    let header = unsafe { &*(ptr as *const BITMAPINFOHEADER) };
+    let width = header.biWidth as u32;
+    let height = header.biHeight.abs() as u32;
+    let bit_count = header.biBitCount;
+    if width == 0 || height == 0 || (bit_count != 24 && bit_count != 32) {
+        return None;
+    }
+
+    // DIB 行按 DWORD 对齐
+    let row_bytes = (((width * bit_count as u32 + 31) & !31) >> 3) as usize;
+    let pixel_offset = std::mem::size_of::<BITMAPINFOHEADER>();
+    let src = unsafe {
+        std::slice::from_raw_parts(
+            (ptr as *const u8).add(pixel_offset),
+            row_bytes * height as usize,
+        )
+    };
+
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    let bottom_up = header.biHeight > 0;
+
+    for y in 0..height {
+        let src_y = if bottom_up { height - 1 - y } else { y } as usize;
+        let row = &src[src_y * row_bytes..(src_y + 1) * row_bytes];
+        if bit_count == 32 {
+            for pixel in row.chunks_exact(4) {
+                rgba.push(pixel[2]); // R
+                rgba.push(pixel[1]); // G
+                rgba.push(pixel[0]); // B
+                rgba.push(pixel[3]); // A
+            }
+        } else {
+            // 24 位：每像素 3 字节，行尾可能有 padding
+            for pixel in row.chunks_exact(3) {
+                rgba.push(pixel[2]);
+                rgba.push(pixel[1]);
+                rgba.push(pixel[0]);
+                rgba.push(255);
+            }
+        }
+    }
+
+    encode_png(width, height, &rgba).ok()
+}
+
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+/// 将 PNG 字节解码为 RGBA 像素（top-down）。
+fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    use std::io::Cursor;
+
+    let decoder = png::Decoder::new(Cursor::new(png_bytes));
+    let mut reader = decoder.read_info().map_err(|e| format!("PNG 解码失败: {e}"))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).map_err(|e| format!("PNG 读取帧失败: {e}"))?;
+    let width = info.width;
+    let height = info.height;
+
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => {
+            let rgb = &buf[..info.buffer_size()];
+            let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
+            for chunk in rgb.chunks_exact(3) {
+                rgba.push(chunk[0]);
+                rgba.push(chunk[1]);
+                rgba.push(chunk[2]);
+                rgba.push(255);
+            }
+            rgba
+        }
+        other => return Err(format!("不支持的 PNG 颜色类型: {other:?}")),
+    };
+
+    Ok((width, height, rgba))
+}
+
+/// 把 base64 编码的 PNG 图片写入系统剪贴板（CF_DIB 格式）。
+///
+/// `base64` 支持纯 base64 或 `data:image/png;base64,` 前缀的 data URL。
+/// 后端解码 PNG → RGBA → BGRA，然后复用现有的 CF_DIB 写入路径。
+pub fn write_png_to_clipboard(base64: &str, width: u32, height: u32) -> Result<(), String> {
+    use base64::Engine;
+
+    let payload = base64
+        .strip_prefix("data:image/png;base64,")
+        .or_else(|| base64.strip_prefix("data:image/png;charset=utf-8;base64," ))
+        .unwrap_or(base64);
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|e| format!("base64 解码失败: {e}"))?;
+
+    let (img_w, img_h, rgba) = decode_png_to_rgba(&png_bytes)?;
+    if img_w != width || img_h != height {
+        return Err(format!(
+            "PNG 尺寸与声明不一致: 声明 {width}x{height}, 实际 {img_w}x{img_h}"
+        ));
+    }
+
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "选区尺寸溢出".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!("RGBA 数据长度不匹配: 期望 {expected}, 实际 {}", rgba.len()));
+    }
+
+    // RGBA → BGRA（CF_DIB 需要 BGRA）。
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for chunk in rgba.chunks_exact(4) {
+        bgra.push(chunk[2]); // B
+        bgra.push(chunk[1]); // G
+        bgra.push(chunk[0]); // R
+        bgra.push(chunk[3]); // A
+    }
+
+    write_bgra_to_clipboard(&bgra, width, height)
+}
+
 /// 把文本写入系统剪贴板（CF_UNICODETEXT 格式）（0.9.7：write_clipboard Capability）。
 ///
 /// 与 `write_bgra_to_clipboard` 同模式：GlobalAlloc → GlobalLock → 写 UTF-16 →

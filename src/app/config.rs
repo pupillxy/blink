@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use std::collections::HashMap;
 
 // ── ConfigKey trait + ConfigStore（0.8.6 §8.1.3）────────────────────────────────
 
@@ -230,13 +231,16 @@ impl Default for SuggestionConfig {
     }
 }
 
-/// Chord 交互分片。总开关 + 提示可见性。
+/// Chord 交互分片。总开关 + 提示可见性 + 动作按键映射。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChordConfig {
     #[serde(default = "default_false")]
     pub chord_enabled: bool,
     #[serde(default = "default_true")]
     pub chord_hint_visible: bool,
+    /// 动作 id → 快捷键绑定覆盖映射。未在 map 中的动作使用默认绑定。
+    #[serde(default = "default_chord_keys")]
+    pub chord_keys: HashMap<String, crate::domain::chord::ChordBinding>,
 }
 
 impl Default for ChordConfig {
@@ -244,8 +248,26 @@ impl Default for ChordConfig {
         Self {
             chord_enabled: false,
             chord_hint_visible: true,
+            chord_keys: default_chord_keys(),
         }
     }
+}
+
+fn default_chord_keys() -> HashMap<String, crate::domain::chord::ChordBinding> {
+    let mut map = HashMap::new();
+    map.insert(
+        "screenshot".to_string(),
+        crate::domain::chord::ChordBinding::with_plain("a"),
+    );
+    map.insert(
+        "selection".to_string(),
+        crate::domain::chord::ChordBinding::with_plain("q"),
+    );
+    map.insert(
+        "clipboard_history".to_string(),
+        crate::domain::chord::ChordBinding::with_plain("c"),
+    );
+    map
 }
 
 /// 三类 disable 黑名单聚合分片。**未来加新黑名单类型(如 `disabled_ai_providers`)
@@ -520,6 +542,9 @@ pub struct AppConfig {
     /// Chord 增强菜单可见性（0.8.5 §6.6）。默认 true——一旦启用 Chord，提示条是发现路径。
     #[serde(default = "default_true")]
     pub chord_hint_visible: bool,
+    /// 用户自定义的 Chord 动作按键映射（动作 id → 完整绑定）。未覆盖的动作使用默认绑定。
+    #[serde(default = "default_chord_keys")]
+    pub chord_keys: HashMap<String, crate::domain::chord::ChordBinding>,
     /// 用户禁用的 Chord 动作 id 列表（0.8.5 §6.6）。存 action id，触发/列表时跳过。
     #[serde(default)]
     pub disabled_chord_actions: Vec<String>,
@@ -553,6 +578,7 @@ impl Default for AppConfig {
             disabled_context_bindings: Vec::new(),
             chord_enabled: false,
             chord_hint_visible: true,
+            chord_keys: default_chord_keys(),
             disabled_chord_actions: Vec::new(),
             window_opacity: default_window_opacity(),
         }
@@ -718,9 +744,10 @@ pub async fn get_config(pool: &SqlitePool) -> AppConfig {
         autosuggest_tab_key: suggestion.autosuggest_tab_key,
         proactive_enabled: suggestion.proactive_enabled,
         empty_query_topn: suggestion.empty_query_topn,
-        // ── ChordConfig 分片 ────────────────────────────────
+        // ── ChordConfig 分片 ────────────────────────────────────────────────
         chord_enabled: chord.chord_enabled,
         chord_hint_visible: chord.chord_hint_visible,
+        chord_keys: chord.chord_keys,
         // ── DisableConfig 分片 ──────────────────────────────
         disabled_builtin_actions: disable.disabled_builtin_actions,
         disabled_context_bindings: disable.disabled_context_bindings,
@@ -773,6 +800,7 @@ pub async fn save_config(pool: &SqlitePool, config: &AppConfig) -> Result<(), St
     ConfigStore::set(pool, &ChordConfig {
         chord_enabled: config.chord_enabled,
         chord_hint_visible: config.chord_hint_visible,
+        chord_keys: config.chord_keys.clone(),
     }).await?;
 
     ConfigStore::set(pool, &DisableConfig {
@@ -942,6 +970,17 @@ pub async fn update_chord_toggles(
     let mut config = get_config(pool).await;
     config.chord_enabled = chord_enabled;
     config.chord_hint_visible = chord_hint_visible;
+    save_config(pool, &config).await
+}
+
+/// 更新 Chord 按键映射（设置页保存时调）。
+/// 触发 `blink://config-changed` 由命令层负责。
+pub async fn update_chord_keys(
+    pool: &SqlitePool,
+    chord_keys: HashMap<String, crate::domain::chord::ChordBinding>,
+) -> Result<(), String> {
+    let mut config = get_config(pool).await;
+    config.chord_keys = chord_keys;
     save_config(pool, &config).await
 }
 
@@ -1360,6 +1399,7 @@ mod tests {
         assert_eq!(suggestion.proactive_enabled, app.proactive_enabled);
         assert_eq!(chord.chord_enabled, app.chord_enabled);
         assert_eq!(chord.chord_hint_visible, app.chord_hint_visible);
+        assert_eq!(chord.chord_keys, app.chord_keys);
         assert_eq!(disable.disabled_builtin_actions, app.disabled_builtin_actions);
     }
 

@@ -13,7 +13,7 @@
 //! 用 `app.state::<SqlitePool>()`,AppContext 仅服务于 setup 期的 Service 编排。
 
 use sqlx::SqlitePool;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::app::ai_config::AIConfig;
 use crate::app::config::AppConfig;
@@ -151,7 +151,12 @@ impl Service for HotkeyService {
     }
     async fn start(&self, ctx: &AppContext) -> Result<(), String> {
         let app = ctx.app.clone();
-        let mut rx = crate::infra::platform::hotkey::start(ctx.config.hotkey.clone(), ctx.config.tap_threshold);
+        let chord_keys = ctx.config.chord_keys.clone();
+        let mut rx = crate::infra::platform::hotkey::start(
+            ctx.config.hotkey.clone(),
+            ctx.config.tap_threshold,
+            chord_keys,
+        );
         tauri::async_runtime::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 match ev {
@@ -166,11 +171,39 @@ impl Service for HotkeyService {
                             crate::infra::utils::perf::record(crate::infra::utils::perf::MetricCategory::Hotkey, "key_to_show", elapsed, None);
                         }
                     }
+                    crate::infra::platform::hotkey::HotkeyEvent::GlobalChord(action_id) => {
+                        tracing::info!(%action_id, "全局 Chord 触发");
+                        if let Err(e) = execute_global_chord(&app, &action_id).await {
+                            tracing::error!(%action_id, error = %e, "全局 Chord 执行失败");
+                        }
+                    }
                 }
             }
         });
         Ok(())
     }
+}
+
+/// 执行全局 Chord 动作（由低级键盘钩子跨窗口触发，无需主窗焦点）。
+async fn execute_global_chord(app: &AppHandle, action_id: &str) -> Result<(), String> {
+    // 门禁：被禁用的 Chord 动作静默忽略。
+    let pool = app.state::<SqlitePool>();
+    let disabled = crate::app::config::get_disabled_chord_actions(&pool).await;
+    if disabled.iter().any(|d| d == action_id) {
+        tracing::debug!(%action_id, "全局 Chord 已禁用,跳过触发");
+        return Ok(());
+    }
+
+    let Some(registry) = app.try_state::<std::sync::Arc<crate::domain::chord::ChordRegistry>>() else {
+        return Err("chord registry 未就绪".into());
+    };
+
+    let surface = registry.trigger_by_id(action_id, app).await?;
+    if surface == crate::domain::chord::ChordSurface::MiniBall {
+        crate::infra::platform::window::hide(app, "global_chord");
+        crate::infra::platform::window::show_chord_ball(app)?;
+    }
+    Ok(())
 }
 
 /// 选区感知服务(0.8.0 §1.1)：启动划词监听(全局鼠标钩子 → 黄金时机 UIA 抓取 → 缓存)。

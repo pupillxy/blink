@@ -177,6 +177,15 @@ impl PluginProcess {
         runtime_type: RuntimeType,
         proxy: Option<(String, String)>,
     ) -> Result<Self, PluginError> {
+        // 提前检查可执行文件是否存在，避免 Windows 弹出生涩的 os error 3。
+        // 对 Python/Node/Powershell 这类通过解释器运行的插件，检查的是脚本/入口文件。
+        if !exec_path.exists() {
+            return Err(PluginError::Spawn(format!(
+                "插件可执行文件不存在：{}，请检查插件是否已正确构建或安装",
+                exec_path.display()
+            )));
+        }
+
         // 根据 runtime 类型构造 Command
         let mut cmd = match runtime_type {
             RuntimeType::Process => {
@@ -548,6 +557,28 @@ impl PluginHandle {
         context: &super::protocol::PluginQueryContext,
         settings: Option<&serde_json::Value>,
     ) -> Result<Vec<PluginItem>, PluginError> {
+        // builtin.translate 已用 Rust 内置实现替换 Python 插件，不再依赖外部解释器。
+        if self.manifest.id == "builtin.translate" {
+            return Ok(crate::domain::translation::handle_query(query, settings).await);
+        }
+
+        // 天气、IP、echo 插件直接用 Rust 内联实现，不再拉起子进程。
+        match self.manifest.id.as_str() {
+            "builtin.weather" => {
+                let resp = crate::domain::plugin::builtin::handle_weather_query(query, settings).await;
+                return Ok(convert_builtin_response(resp));
+            }
+            "builtin.ip" => {
+                let resp = crate::domain::plugin::builtin::handle_ip_query(settings).await;
+                return Ok(convert_builtin_response(resp));
+            }
+            "builtin.echo" => {
+                let resp = crate::domain::plugin::builtin::handle_echo_query(query, context);
+                return Ok(convert_builtin_response(resp));
+            }
+            _ => {}
+        }
+
         let timeout_ms = self.manifest.timeout_ms();
 
         // 短暂持锁:确保进程存在,clone Arc 后释放。
@@ -614,6 +645,21 @@ impl PluginHandle {
         arguments: &serde_json::Value,
         settings: Option<&serde_json::Value>,
     ) -> Result<Vec<PluginItem>, PluginError> {
+        // builtin.translate 已用 Rust 内置实现替换 Python 插件。
+        if self.manifest.id == "builtin.translate" && tool_name == "translate" {
+            return Ok(crate::domain::translation::handle_tool_call(arguments, settings).await);
+        }
+
+        // 天气、IP 插件的 tool-call 也走 Rust 内联实现。
+        if self.manifest.id == "builtin.weather" && tool_name == "get_weather" {
+            let resp = crate::domain::plugin::builtin::handle_weather_tool_call(arguments, settings).await;
+            return Ok(convert_builtin_response(resp));
+        }
+        if self.manifest.id == "builtin.ip" && tool_name == "get_ip" {
+            let resp = crate::domain::plugin::builtin::handle_ip_tool_call(arguments, settings).await;
+            return Ok(convert_builtin_response(resp));
+        }
+
         let timeout_ms = self.manifest.timeout_ms();
 
         // 短暂持锁:确保进程存在,clone Arc 后释放。
@@ -722,9 +768,24 @@ pub fn probe_interpreters() -> InterpretersStatus {
     InterpretersStatus { python, node }
 }
 
+/// 将 Rust 内联插件返回的 PluginResponse 转成 Vec<PluginItem>。
+/// 若插件返回 error，则生成一个可展示错误信息的 PluginItem，与原插件协议行为一致。
+fn convert_builtin_response(resp: PluginResponse) -> Vec<PluginItem> {
+    if let Some(err) = resp.error {
+        vec![PluginItem {
+            title: err.message,
+            subtitle: None,
+            score: 0.0,
+            action: PluginAction::None,
+        }]
+    } else {
+        resp.items
+    }
+}
+
 /// 执行 HTTP 请求（插件代理请求用）。使用 reqwest 并遵循全局代理配置。
 /// 返回 (status_code, body, error)。
-async fn execute_http_request(
+pub(crate) async fn execute_http_request(
     method: &str,
     url: &str,
     body: Option<&str>,

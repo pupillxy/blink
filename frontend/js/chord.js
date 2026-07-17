@@ -1,6 +1,6 @@
 //! Chord 提示（0.8.5 §6.1 / §6.4 视觉重构）：
-//! 按住 Alt + 用户未开始交互（chordEligible: query 空 + 结果空）时，
-//! 在 ghost overlay 里以影子形式提示可用 Alt+字母 动作。
+//! 主窗可见 + 用户未开始交互（chordEligible: query 空 + 结果空）时，
+//! 在 ghost overlay 里以影子形式提示可用组合键动作。
 //!
 //! **视觉分工**（与 ghost 模块的分层）：
 //! - `.ghost-suggest`（ghost.js 管）：keyword/context 补全 → 强意图信号，优先展示
@@ -8,16 +8,16 @@
 //! CSS `:has()` 保证同时命中时 chord 让位 suggest——不重叠、不撑布局。
 //!
 //! **渲染**：走 `kbd.js::renderCombo` 工具生成键帽（与 statusbar / 设置页同源），
-//! 组合键内嵌 `+` 让"Alt+A 是一组"的心智清晰；不同 chord 之间用竖线加大间距的分隔符。
+//! 组合键内嵌 `+` 让"这是一组"的心智清晰；不同 chord 之间用竖线加大间距的分隔符。
 //! 详见 product-principles §14.7 键盘提示样式统一。
 //!
 //! **开关**（0.8.5.1 §6.6）：
 //! - `chord_enabled=false` → refresh 直接清空 actions,不 render;keyboard.js 的
 //!   `chordEligible` 通过 `isEnabled()` 读同一 flag,保触发链一致
 //! - `chord_hint_visible=false` → refresh 清空 ghost-chord DOM,但 actions 仍在（用户
-//!   仍可 Alt+字母 触发,只是不显示提示）
+//!   仍可按组合键触发,只是不显示提示）
 //!
-//! 悬浮球形态（Alt+Q 划词）是独立 webview（chord-ball.html），不在此模块。
+//! 悬浮球形态（划词）是独立 webview（chord-ball.html），不在此模块。
 
 import { invoke } from "./tauri.js";
 import { listChordActions } from "./api.js";
@@ -41,12 +41,18 @@ export function isEnabled() {
   return chordEnabled;
 }
 
-/** 当前 Chord 动作列表（statusbar 降级渲染用）。 */
+/** 当前 Chord 动作列表（keyboard.js 匹配用 / statusbar 降级渲染用）。 */
 export function getActions() {
   return chordEnabled && hintVisible ? chordActions : [];
 }
 
+/** 当前 Chord 绑定快照（keyboard.js 在 keydown 时直接匹配，避免每次查 DOM）。 */
+export function getBindings() {
+  return chordEnabled ? chordActions.map((a) => a.binding) : [];
+}
+
 // ── 可见性变化回调（statusbar 订阅用）─────────────────────────────────────
+
 let onVisibilityChangeCallback = null;
 
 /** 订阅 chord-visible 状态变化（statusbar.init 调一次）。 */
@@ -108,8 +114,8 @@ function render() {
     }
     const item = document.createElement("span");
     item.className = "chord-item";
-    // renderCombo 走项目通用键帽,组合键内 kbd 用 `+` 连接（见 kbd.css 变更）
-    item.appendChild(renderCombo(`Alt+${a.key.toUpperCase()}`));
+    // renderCombo 走项目通用键帽,组合键内 kbd 用 `+` 连接
+    item.appendChild(renderCombo(a.binding.display));
     const label = document.createElement("span");
     label.className = "chord-label";
     label.textContent = a.label;

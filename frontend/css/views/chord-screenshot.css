@@ -59,3 +59,174 @@ html, body {
   font-size: var(--text-lg);
   display: none;
 }
+
+/* ── 截图编辑器工具栏 ──────────────────────────────────────────────────────── */
+#toolbar {
+  position: fixed;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(30, 30, 30, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  z-index: 100;
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 12px;
+}
+
+#toolbar.hidden {
+  display: none;
+}
+
+#toolbar .tool-group,
+#toolbar .action-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+#toolbar .divider {
+  width: 1px;
+  height: 20px;
+  background: rgba(255, 255, 255, 0.15);
+  margin: 0 2px;
+}
+
+#toolbar button {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 5px 10px;
+  color: rgba(255, 255, 255, 0.9);
+  background: transparent;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+#toolbar button:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+#toolbar button.active {
+  background: rgba(74, 158, 255, 0.2);
+  border-color: #4a9eff;
+  color: #fff;
+}
+
+
+
+/* ── 颜色/大小面板 ─────────────────────────────────────────────────────────── */
+#tool-panel {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(30, 30, 30, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  z-index: 100;
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 12px;
+}
+
+#tool-panel.hidden {
+  display: none;
+}
+
+#tool-panel .panel-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#tool-panel .color-row {
+  flex-wrap: wrap;
+}
+
+#tool-panel .color-swatch {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  padding: 0;
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
+  transition: transform 0.1s, border-color 0.15s;
+}
+
+#tool-panel .color-swatch:hover {
+  transform: scale(1.1);
+}
+
+#tool-panel .color-swatch.active {
+  border-color: #fff;
+}
+
+#tool-panel .color-swatch.custom {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #ff4d4d, #ffff4d, #4d9eff);
+  color: #fff;
+  font-size: 14px;
+  font-weight: bold;
+}
+
+#color-picker {
+  position: absolute;
+  visibility: hidden;
+  width: 0;
+  height: 0;
+}
+
+#tool-panel .size-row {
+  color: rgba(255, 255, 255, 0.9);
+}
+
+#tool-panel .size-row span {
+  min-width: 56px;
+  white-space: nowrap;
+}
+
+#tool-panel #size-slider {
+  width: 120px;
+  accent-color: #4a9eff;
+}
+
+/* ── 工具光标预览 ──────────────────────────────────────────────────────────── */
+#cursor-preview {
+  position: fixed;
+  pointer-events: none;
+  z-index: 99;
+  display: none;
+  box-sizing: border-box;
+}
+
+/* ── 文字输入框 ────────────────────────────────────────────────────────────── */
+.screenshot-text-input {
+  position: fixed;
+  display: inline-block;
+  min-width: 40px;
+  max-width: 600px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #fff;
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-weight: normal;
+  line-height: 1;
+  letter-spacing: normal;
+  white-space: nowrap;
+  overflow: hidden;
+  outline: 1px dashed rgba(255, 255, 255, 0.7);
+  box-sizing: border-box;
+  z-index: 101;
+  caret-color: #fff;
+}

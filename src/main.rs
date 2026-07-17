@@ -88,6 +88,8 @@ fn main() {
                         .status(200)
                         .header("Content-Type", "image/png")
                         .header("Cache-Control", "no-store")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header("Cross-Origin-Resource-Policy", "cross-origin")
                         .body(bytes)
                         .unwrap(),
                     None => {
@@ -343,7 +345,9 @@ fn main() {
             app.manage(router.clone());
 
             // 0.8.5 Chord：构建 registry（注册 stub 动作）
+            // 注入用户自定义按键映射，未覆盖的动作用默认键
             let chord_registry = std::sync::Arc::new(crate::domain::chord::build_default_registry());
+            chord_registry.set_key_overrides(app_config.chord_keys.clone());
             // 0.8.6 Action 统一执行入口
             let action_registry = std::sync::Arc::new(crate::domain::execution::ActionRegistry::new());
             // 0.9.7 Capability 能力协议层（inventory 自动收集 5 个样板能力）
@@ -492,7 +496,16 @@ fn main() {
             app::commands::poll_chord_selection,
             app::commands::confirm_chord_selection,
             app::commands::capture_region,
+            app::commands::capture_region_rgba,
+            app::commands::capture_region_png,
+            app::commands::read_clipboard_image,
+            app::commands::pin_screenshot,
+            app::commands::pin_screenshot_png,
+            app::commands::emit_pin_overlay,
+            app::commands::ocr_screenshot,
+            app::commands::translate_screenshot,
             app::commands::hide_screenshot_overlay,
+            app::commands::screenshot_overlay_ready,
             app::commands::get_storage_info,
             app::commands::clear_history,
             app::commands::get_app_info,

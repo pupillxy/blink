@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod context;
 pub mod hotkey;
 pub mod locale;
+pub mod ocr;
 pub mod screenshot;
 pub mod secret;
 pub mod selection;

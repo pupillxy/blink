@@ -8,3 +8,4 @@ pub mod execution;
 pub mod intent;
 pub mod plugin;
 pub mod search;
+pub mod translation;

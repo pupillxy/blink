@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Blink Pin</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100vw;
+        height: 100vh;
+        overflow: hidden;
+        background: transparent;
+        user-select: none;
+      }
+      #container {
+        position: relative;
+        width: 100%;
+        height: 100%;
+      }
+      #overlay-layer {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 5;
+      }
+      .pin-text-overlay {
+        position: absolute;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+        white-space: nowrap;
+        font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+        line-height: 1;
+        box-sizing: border-box;
+        font-size: calc(var(--base-font-size, 14px) * var(--pin-scale, 1));
+      }
+      #pin-img {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: fill;
+        cursor: grab;
+        -webkit-user-drag: none;
+      }
+      #pin-img:active {
+        cursor: grabbing;
+      }
+      #close-btn {
+        position: absolute;
+        top: 4px;
+        right: 4px;
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        border: none;
+        background: rgba(30, 30, 30, 0.85);
+        color: #fff;
+        font-size: 14px;
+        line-height: 22px;
+        text-align: center;
+        cursor: pointer;
+        opacity: 0;
+        transition: opacity 0.15s;
+        z-index: 10;
+      }
+      #container:hover #close-btn {
+        opacity: 1;
+      }
+      #close-btn:hover {
+        background: rgba(200, 40, 40, 0.9);
+      }
+      #size-hint {
+        position: absolute;
+        bottom: 4px;
+        right: 4px;
+        background: rgba(0, 0, 0, 0.65);
+        color: #fff;
+        font-size: 11px;
+        padding: 2px 6px;
+        border-radius: 4px;
+        opacity: 0;
+        transition: opacity 0.15s;
+        pointer-events: none;
+      }
+      #container:hover #size-hint {
+        opacity: 1;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="container">
+      <img id="pin-img" draggable="false" />
+      <div id="overlay-layer"></div>
+      <button id="close-btn" title="关闭">×</button>
+      <div id="size-hint"></div>
+    </div>
+
+    <script type="module">
+      const TAU = window.__TAURI__;
+      const getCurrentWindow = TAU?.window?.getCurrentWindow;
+      const listen = TAU?.event?.listen;
+      const img = document.getElementById("pin-img");
+      const closeBtn = document.getElementById("close-btn");
+      const sizeHint = document.getElementById("size-hint");
+      const overlayLayer = document.getElementById("overlay-layer");
+      const container = document.getElementById("container");
+
+      const urlParams = new URLSearchParams(window.location.search);
+      const label = urlParams.get("label") || "";
+
+      let win = null;
+      let naturalWidth = 0;
+      let naturalHeight = 0;
+      let currentScale = 1;
+      let pendingOverlay = null;
+
+      container.style.setProperty("--pin-scale", currentScale);
+
+      if (typeof getCurrentWindow === "function") {
+        try {
+          win = getCurrentWindow();
+        } catch (e) {
+          console.error("获取当前窗口失败", e);
+        }
+      }
+
+      function applyOverlay(overlay) {
+        if (!overlay) return;
+        const ow = overlay.width || naturalWidth || 1;
+        const oh = overlay.height || naturalHeight || 1;
+        const lines = overlay.lines || [];
+        overlayLayer.innerHTML = "";
+        const dpr = window.devicePixelRatio || 1;
+        for (const line of lines) {
+          const div = document.createElement("div");
+          div.className = "pin-text-overlay";
+          div.style.left = `${(line.x / ow) * 100}%`;
+          div.style.top = `${(line.y / oh) * 100}%`;
+          div.style.width = `${(line.w / ow) * 100}%`;
+          div.style.height = `${(line.h / oh) * 100}%`;
+          div.style.backgroundColor = line.bg || "rgba(0,0,0,0.85)";
+          div.style.color = line.color || "#ffffff";
+          div.style.setProperty("--base-font-size", `${Math.max(8, (line.fontSize || 14) / dpr)}px`);
+          div.textContent = line.text || "";
+          overlayLayer.appendChild(div);
+        }
+      }
+
+      // 监听后端下发的图片数据
+      if (typeof listen === "function") {
+        listen("pin-image", (event) => {
+          const payload = event?.payload || event;
+          if (payload?.label !== label) return;
+          if (payload?.base64) {
+            const b64 = payload.base64;
+            img.src = b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64;
+            naturalWidth = payload.width || 0;
+            naturalHeight = payload.height || 0;
+            updateSizeHint();
+            if (pendingOverlay) {
+              applyOverlay(pendingOverlay);
+              pendingOverlay = null;
+            }
+          }
+        }).catch((e) => console.error("监听 pin-image 失败", e));
+
+        listen("pin-translate-overlay", (event) => {
+          const payload = event?.payload || event;
+          if (payload?.label !== label) return;
+          if (naturalWidth === 0 || naturalHeight === 0) {
+            pendingOverlay = payload;
+            return;
+          }
+          applyOverlay(payload);
+        }).catch((e) => console.error("监听 pin-translate-overlay 失败", e));
+      }
+
+      // 拖拽移动窗口
+      img.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        if (win && typeof win.startDragging === "function") {
+          win.startDragging().catch((e) => console.error("startDragging 失败", e));
+        }
+      });
+
+      // 滚轮缩放：naturalWidth/Height 是物理像素，setSize 需要逻辑像素，需按 DPR 换算。
+      img.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        if (!win || naturalWidth === 0 || naturalHeight === 0) return;
+        const delta = Math.sign(e.deltaY);
+        const step = delta > 0 ? 0.9 : 1.1;
+        currentScale = Math.max(0.2, Math.min(3, currentScale * step));
+        container.style.setProperty("--pin-scale", currentScale);
+        const dpr = window.devicePixelRatio || 1;
+        const newW = Math.round(naturalWidth * currentScale / dpr);
+        const newH = Math.round(naturalHeight * currentScale / dpr);
+        if (typeof win.setSize === "function") {
+          win.setSize({ width: newW, height: newH }).catch((e) => console.error("setSize 失败", e));
+        }
+        updateSizeHint();
+      }, { passive: false });
+
+      // 关闭窗口
+      closeBtn.addEventListener("click", () => {
+        if (win && typeof win.close === "function") {
+          win.close().catch((e) => console.error("close 失败", e));
+        } else {
+          window.close();
+        }
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if (win && typeof win.close === "function") {
+            win.close().catch((e) => console.error("close 失败", e));
+          } else {
+            window.close();
+          }
+        }
+      });
+
+      function updateSizeHint() {
+        if (naturalWidth && naturalHeight) {
+          sizeHint.textContent = `${Math.round(naturalWidth * currentScale)} × ${Math.round(naturalHeight * currentScale)}`;
+        }
+      }
+    </script>
+  </body>
+</html>

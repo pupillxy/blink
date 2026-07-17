@@ -20,22 +20,27 @@
 //! pub struct LinuxHotkeyManager { /* X11/Wayland */ }
 //! ```
 
+use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 use std::time::Instant;
 
 use tokio::sync::mpsc;
 
 use crate::app::config::HotkeyConfig;
+use crate::domain::chord::ChordBinding;
 
 /// 热键事件（由 hook 线程发往主线程）。
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum HotkeyEvent {
-    /// 快捷键触发（tap），附带触发时刻用于延迟测量。
+    /// 主热键触发（tap），附带触发时刻用于延迟测量。
     Tap(Instant),
+    /// 全局 Chord 动作触发（跨窗口、无需主窗焦点）。
+    /// `String` 为动作 id（如 `"screenshot"`）。
+    GlobalChord(String),
 }
 
-/// 热键运行时状态(配置 + tap 阈值 + 事件发送端)。
+/// 热键运行时状态(配置 + tap 阈值 + 全局 Chord 绑定 + 事件发送端)。
 ///
 /// Win32 hook 回调(`windows.rs::ll_proc`)运行在 OS 直接调用的 C 函数里,无法接收
 /// `&self`,只能访问进程级全局。故这里用单一 `OnceLock<HotkeyRuntime>` 收敛——
@@ -45,6 +50,9 @@ pub enum HotkeyEvent {
 struct HotkeyRuntime {
     config: RwLock<HotkeyConfig>,
     tap_threshold: RwLock<u64>,
+    /// 动作 id → ChordBinding，作为全局快捷键在 LL hook 中匹配。
+    /// 与 Chord 模式的前端监听独立：这里不需要主窗焦点即可触发。
+    global_chords: RwLock<HashMap<String, ChordBinding>>,
     sender: mpsc::UnboundedSender<HotkeyEvent>,
 }
 
@@ -62,13 +70,18 @@ mod recorder;
 pub use recorder::record_hotkey_blocking;
 
 /// 启动热键线程，返回事件接收端。
-pub fn start(config: HotkeyConfig, tap_threshold: u64) -> mpsc::UnboundedReceiver<HotkeyEvent> {
+pub fn start(
+    config: HotkeyConfig,
+    tap_threshold: u64,
+    global_chords: HashMap<String, ChordBinding>,
+) -> mpsc::UnboundedReceiver<HotkeyEvent> {
     let (tx, rx) = mpsc::unbounded_channel::<HotkeyEvent>();
 
-    // 初始化运行时状态(config / tap_threshold / sender 合并为单一全局)
+    // 初始化运行时状态(config / tap_threshold / global_chords / sender 合并为单一全局)
     let _ = RUNTIME.set(HotkeyRuntime {
         config: RwLock::new(config),
         tap_threshold: RwLock::new(tap_threshold),
+        global_chords: RwLock::new(global_chords),
         sender: tx,
     });
 
@@ -96,6 +109,15 @@ pub fn update_tap_threshold(threshold: u64) {
     }
 }
 
+/// 更新全局 Chord 绑定（线程安全）。设置页保存时调用。
+pub fn update_global_chords(chords: HashMap<String, ChordBinding>) {
+    if let Some(rt) = RUNTIME.get() {
+        if let Ok(mut guard) = rt.global_chords.write() {
+            *guard = chords;
+        }
+    }
+}
+
 /// 获取当前热键配置（供平台模块调用）。
 pub fn get_current_config() -> HotkeyConfig {
     RUNTIME
@@ -110,6 +132,14 @@ pub fn get_tap_threshold() -> u64 {
         .get()
         .and_then(|rt| rt.tap_threshold.read().ok().map(|g| *g))
         .unwrap_or(300)
+}
+
+/// 获取当前全局 Chord 绑定快照（供平台模块调用）。
+pub fn get_global_chords() -> HashMap<String, ChordBinding> {
+    RUNTIME
+        .get()
+        .and_then(|rt| rt.global_chords.read().ok().map(|g| g.clone()))
+        .unwrap_or_default()
 }
 
 /// 发送热键事件（供平台模块调用）。

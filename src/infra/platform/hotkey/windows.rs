@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{HotkeyEvent, get_current_config, get_tap_threshold, send_event};
+use super::{HotkeyEvent, get_current_config, get_global_chords, get_tap_threshold, send_event};
 
 // ── 修饰键物理态 bitmask ────────────────────────────────────────────────────────
 // 8 个具体修饰键各占一位。用于「现查物理态 → 与配置精确匹配」,替代旧的累积镜像。
@@ -29,7 +29,16 @@ const MOD_RALT: u16 = 1 << 5;
 const MOD_LMETA: u16 = 1 << 6;
 const MOD_RMETA: u16 = 1 << 7;
 
-/// hook 线程私有状态(触发判定)。仅 3 个字段,生命周期都限于一次主键 down→up。
+/// 一次 armed 命中后，触发目标类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArmedTarget {
+    /// 主热键（如 Alt+Space）——toggle 主窗。
+    MainHotkey,
+    /// 全局 Chord 动作（如截图）——不需要主窗焦点。
+    GlobalChord(String), // action_id
+}
+
+/// hook 线程私有状态(触发判定)。生命周期限于一次主键 down→up。
 struct State {
     /// 主键首次 down 时刻(tap/hold 时长判定)。
     down_since: Option<Instant>,
@@ -37,6 +46,8 @@ struct State {
     /// 哪个主键松开」,一次 down→up 即清。用 String 而非 bool 以稳健处理 autorepeat、
     /// keyup 配对与运行时配置切换。
     armed_key: Option<String>,
+    /// 当前 armed 命中的触发目标。
+    armed_target: Option<ArmedTarget>,
     /// armed 后是否出现过其他键 down(出现 → 判 hold,不触发)。
     aborted: bool,
 }
@@ -45,6 +56,7 @@ thread_local! {
     static STATE: std::cell::RefCell<State> = std::cell::RefCell::new(State {
         down_since: None,
         armed_key: None,
+        armed_target: None,
         aborted: false,
     });
 }
@@ -171,6 +183,21 @@ fn modifiers_satisfied(config: &crate::app::config::HotkeyConfig) -> bool {
     modifiers_mask_satisfies_config(&config.modifiers, mask)
 }
 
+/// 判断某个按键 + 当前修饰键是否命中任意全局 Chord 绑定。
+/// 返回命中的动作 id（如 `"screenshot"`）。键名统一小写后比较。
+fn match_global_chord(key: &str, pressed_mask: u16) -> Option<String> {
+    let mask = apply_altgr_correction(pressed_mask);
+    let chords = get_global_chords();
+    for (action_id, binding) in chords {
+        if binding.key.to_lowercase() == key.to_lowercase()
+            && modifiers_mask_satisfies_config(&binding.modifiers, mask)
+        {
+            return Some(action_id);
+        }
+    }
+    None
+}
+
 
 
 /// 将虚拟键码转换为配置中的键名。
@@ -276,7 +303,8 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
 
         STATE.with(|cell| {
             let mut s = cell.borrow_mut();
-            let key = vk_to_key(vk);
+            let key = vk_to_key(vk).map(|k| k.to_lowercase());
+            let pressed_mask = current_modifier_mask();
 
             if is_down {
                 let Some(key) = key else {
@@ -297,9 +325,15 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                     return;
                 }
 
-                // 未 armed:仅当「是配置主键 且 修饰键此刻满足」才 arm。
-                if key == config.key && modifiers_satisfied(&config) {
+                // 未 armed:优先匹配主热键；再匹配全局 Chord 绑定。
+                if key == config.key.to_lowercase() && modifiers_satisfied(&config) {
                     s.armed_key = Some(key);
+                    s.armed_target = Some(ArmedTarget::MainHotkey);
+                    s.down_since = Some(Instant::now());
+                    s.aborted = false;
+                } else if let Some(action_id) = match_global_chord(&key, pressed_mask) {
+                    s.armed_key = Some(key);
+                    s.armed_target = Some(ArmedTarget::GlobalChord(action_id));
                     s.down_since = Some(Instant::now());
                     s.aborted = false;
                 }
@@ -309,6 +343,7 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 if s.armed_key.as_deref() != Some(key.as_str()) {
                     return;
                 }
+                let target = s.armed_target.take();
                 let since = s.down_since.take();
                 let aborted = s.aborted;
                 s.armed_key = None;
@@ -324,7 +359,15 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 // 触发。无需在此复查修饰键:arm 时已现查物理态精确匹配(根治了残留误触发),
                 // 按下期间任何异键 down 都会 aborted。keyup 时若再查修饰键物理态,会因「快速
                 // 按组合键时 Alt 略早于主键松开」导致漏触发,故不复查。
-                send_event(HotkeyEvent::Tap(Instant::now()));
+                match target {
+                    Some(ArmedTarget::MainHotkey) => {
+                        send_event(HotkeyEvent::Tap(Instant::now()));
+                    }
+                    Some(ArmedTarget::GlobalChord(action_id)) => {
+                        send_event(HotkeyEvent::GlobalChord(action_id));
+                    }
+                    None => {}
+                }
             }
         });
     }
@@ -358,6 +401,10 @@ fn feed_recorder(vk: u32, wparam: WPARAM) {
         }
     } else if is_down {
         // 非修饰键:按下即完成录制;松开不关心。
+        // 录制期间屏蔽 Alt+Tab 等系统快捷键,避免用户切窗时被误录为快捷键。
+        if vk == VK_TAB.0 as u32 && super::recorder::has_modifier("alt") {
+            return;
+        }
         let Some(name) = vk_to_key(vk) else { return };
         super::recorder::feed(super::recorder::RecordInput::KeyDown(name));
     }

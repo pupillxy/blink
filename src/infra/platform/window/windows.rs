@@ -470,6 +470,103 @@ pub fn show_chord_ball(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 创建固定截图浮动窗口（0.9.8）。
+///
+/// 接收选区编辑后的 RGBA 像素数据，编码为 PNG 后通过 base64 下发给新窗口。
+/// 窗口无边框、透明背景、始终置顶，支持拖拽移动与滚轮缩放。
+pub fn create_pin_window(
+    app: &AppHandle,
+    rgba: Vec<u8>,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> Result<String, String> {
+    use base64::Engine;
+
+    if rgba.len() != (w as usize) * (h as usize) * 4 {
+        return Err(format!(
+            "RGBA 数据长度不匹配: 期望 {}, 实际 {}",
+            (w as usize) * (h as usize) * 4,
+            rgba.len()
+        ));
+    }
+
+    // RGBA → PNG
+    let png_bytes = {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+            writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+        }
+        out
+    };
+    let base64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+    create_pin_window_from_png(app, base64, x, y, w, h)
+}
+
+/// 创建固定截图浮动窗口：直接接收 PNG base64 字符串，避免后端再次编码。
+///
+/// `base64` 支持纯 base64 或 `data:image/png;base64,` 前缀的 data URL。
+pub fn create_pin_window_from_png(
+    app: &AppHandle,
+    base64: String,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> Result<String, String> {
+    use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
+    use uuid::Uuid;
+
+    let label = format!("pin-{}", Uuid::new_v4());
+
+    // 固定窗口直接用物理像素创建，再由 place_at_physical 强制定位。
+    // 避免在不同 DPI 的显示器上因 Tauri 逻辑像素换算导致窗口比例/位置偏差。
+    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(format!("chord-pin.html?label={}", label).into()))
+        .title("")
+        .inner_size(w as f64, h as f64)
+        .position(x as f64, y as f64)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("创建固定窗口失败: {e}"))?;
+
+    // 用物理像素精确定位，确保窗口客户区与选区 1:1 重合，图片不被拉伸。
+    if let Ok(hwnd) = win.hwnd() {
+        let hwnd = HWND(hwnd.0 as _);
+        place_at_physical(hwnd, x, y, w, h);
+    }
+
+    let app_handle = app.clone();
+    let label_for_emit = label.clone();
+    let payload = serde_json::json!({
+        "label": label_for_emit,
+        "base64": base64,
+        "width": w,
+        "height": h,
+    });
+
+    tauri::async_runtime::spawn(async move {
+        // 等 webview 加载并注册监听器后再发图片；页面简单，50ms 足够，避免用户感觉卡顿。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(win) = app_handle.get_webview_window(&label_for_emit) {
+            let _ = win.emit("pin-image", payload);
+            let _ = win.show();
+        }
+    });
+
+    Ok(label)
+}
+
 /// 给窗口加 WS_EX_NOACTIVATE——点击不激活，用户能回原应用选文本（划词必需）。
 fn apply_no_activate(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, WS_EX_NOACTIVATE};
@@ -500,15 +597,17 @@ pub fn show_screenshot_overlay(
     use tauri::{WebviewUrl, WebviewWindowBuilder};
     const LABEL: &str = "chord-screenshot";
 
-    // 复用已存在的窗口：先 eval 清屏 + 重定位 → show → 触发重新加载
+    // 复用已存在的窗口：先隐藏，再强制整页刷新，确保 JS/DOM/canvas 全部重置。
+    // 不再依赖 eval 调用 __blinkReloadScreenshot（webview 执行时机不可靠）。
+    // 页面加载后会自行 resetState + loadScreenshot，完成后通过 screenshot_overlay_ready 显示窗口。
     if let Some(win) = app.get_webview_window(LABEL) {
-        // 先清屏再 show —— 否则窗口刚出来会看到上次结束时的选区/虚线框闪一下
-        // （webview `.show()` 到 __blinkReloadScreenshot 执行之间有毫秒级空档）
-        let _ = win.eval("window.__blinkReloadScreenshot && window.__blinkReloadScreenshot()");
+        let _ = win.hide();
+        // 预热的窗口 URL 可能是 chord-screenshot.html?preheat=1，这里强制导航到正常 URL，
+        // 避免复用时仍带 preheat 参数导致前端不加载截图。
+        let _ = win.eval("location.replace('chord-screenshot.html')");
         if let Ok(hwnd) = win.hwnd() {
             place_at_physical(HWND(hwnd.0 as _), meta.virtual_x, meta.virtual_y, meta.width, meta.height);
         }
-        let _ = win.show();
         return Ok(());
     }
 
@@ -523,6 +622,7 @@ pub fn show_screenshot_overlay(
         .skip_taskbar(true)
         .shadow(false)
         .focused(true)
+        .visible(false)
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -563,6 +663,9 @@ pub fn place_at_physical(hwnd: HWND, x: i32, y: i32, w: u32, h: u32) {
 /// 隐藏截图覆盖窗 + 清空 SESSION（释放位图内存）。
 pub fn hide_screenshot_overlay(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("chord-screenshot") {
+        // 隐藏前先把 canvas 置为不可见，避免下次复用窗口 show() 时
+        // 在 __blinkReloadScreenshot 执行前闪出上次的选区/虚线框。
+        let _ = win.eval("const c=document.getElementById('canvas'); if(c) c.style.opacity='0';");
         let _ = win.hide();
     }
     crate::infra::platform::screenshot::end_session();
@@ -709,7 +812,8 @@ pub fn preheat_secondary_windows(app: AppHandle) {
         // --- chord-screenshot（截图 overlay，透明全屏层） ---
         if app.get_webview_window("chord-screenshot").is_none() {
             use tauri::{WebviewUrl, WebviewWindowBuilder};
-            match WebviewWindowBuilder::new(&app, "chord-screenshot", WebviewUrl::App("chord-screenshot.html".into()))
+            // 预热时带 ?preheat=1，前端识别后跳过自动加载，避免空 SESSION 导致弹窗报错。
+            match WebviewWindowBuilder::new(&app, "chord-screenshot", WebviewUrl::App("chord-screenshot.html?preheat=1".into()))
                 .title("")
                 .inner_size(1920.0, 1080.0) // 默认尺寸，实际使用时 place_at_physical 会覆盖
                 .decorations(false)

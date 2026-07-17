@@ -2,6 +2,9 @@
 //!
 //! 命令保持轻量——编排逻辑，不含业务实现。
 
+use std::collections::HashMap;
+
+use base64::Engine;
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
@@ -238,35 +241,37 @@ pub async fn list_builtin_actions(
 }
 
 
-/// 触发 Chord 动作（0.8.5 §六）。前端 Alt+字母 → invoke 此 command。
+/// 触发 Chord 动作（0.8.5 §六）。前端按用户配置的组合键匹配后 invoke 此 command。
 ///
-/// key 为字母（不区分大小写）。未注册 → Err（前端 log，不弹窗）。
+/// `binding` 为完整快捷键对象 `{ modifiers, key, display }`。未注册 → Err（前端 log，不弹窗）。
 ///
 /// **surface 分派**（0.8.5 §6.4 简化后）：
-/// - `MiniBall` (Alt+Q 划词)：hide 主窗 + show chord-ball 悬浮窗
-/// - `Screenshot` (Alt+A) / `Default` / 其它：action 自己在 execute 内决定 UI 反馈
+/// - `MiniBall` (划词)：hide 主窗 + show chord-ball 悬浮窗
+/// - `Screenshot` / `Default` / 其它：action 自己在 execute 内决定 UI 反馈
 ///   （如 ClipboardHistoryAction 自 emit fill-query），command 层不再统一后处理
 ///
 /// **门禁**（0.8.7 修复）：设置页取消勾选的 Chord 动作 → disabled 列表命中即静默早退。
-/// 前端 `list_chord_actions` 已过滤 disabled 只是让"提示条不显示"，但 Alt+字母 触发是
+/// 前端 `list_chord_actions` 已过滤 disabled 只是让"提示条不显示"，但组合键触发是
 /// **另一条独立路径**（前端 keyboard.js 直接按物理键 invoke），必须在 command 层守门。
 #[tauri::command]
-pub async fn trigger_chord(app: tauri::AppHandle, key: String) -> Result<(), String> {
-    tracing::debug!(%key, "trigger_chord");
+pub async fn trigger_chord(
+    app: tauri::AppHandle,
+    binding: crate::domain::chord::ChordBinding,
+) -> Result<(), String> {
+    tracing::debug!(binding = %binding.display, "trigger_chord");
     let Some(registry) = app.try_state::<std::sync::Arc<crate::domain::chord::ChordRegistry>>() else {
         return Err("chord registry 未就绪".into());
     };
-    // 查该 key 对应的 action id,若在 disabled 列表 → 早退
-    let key_lower = key.to_lowercase();
-    if let Some(action_id) = registry.action_id_for_key(&key_lower) {
+    // 查该绑定对应的 action id,若在 disabled 列表 → 早退
+    if let Some(action_id) = registry.action_id_for_binding(&binding) {
         let pool = app.state::<sqlx::SqlitePool>();
         let disabled = crate::app::config::get_disabled_chord_actions(&pool).await;
         if disabled.iter().any(|d| d == action_id) {
-            tracing::debug!(%key_lower, %action_id, "chord 已禁用,跳过触发");
+            tracing::debug!(binding = %binding.display, %action_id, "chord 已禁用,跳过触发");
             return Ok(());
         }
     }
-    let surface = registry.trigger(&key, &app).await?;
+    let surface = registry.trigger(&binding, &app).await?;
     // surface=MiniBall → 显示 chord-ball 悬浮窗（划词指示，不抢焦点）
     if surface == crate::domain::chord::ChordSurface::MiniBall {
         // 隐藏主窗（球作划词指示，主窗不打扰）+ 显示悬浮球
@@ -308,10 +313,314 @@ pub async fn capture_region(
     Ok(())
 }
 
+/// 确认带编辑的截图选区（前端在 canvas 上完成画笔/马赛克/箭头等编辑后调用）。
+///
+/// - `x/y/w/h`：选区在虚拟屏幕上的**物理像素**坐标。
+/// - `rgba`：选区矩形在前端 canvas 上的 RGBA 像素数据（top-down，每行 `w*4` 字节）。
+///   后端将其转换为 BGRA 后直接写入剪贴板 CF_DIB，不再走 SESSION 裁剪。
+#[tauri::command]
+pub async fn capture_region_rgba(
+    app: tauri::AppHandle,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+) -> Result<(), String> {
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "选区尺寸溢出".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA 数据长度不匹配: 期望 {} 字节, 实际 {} 字节",
+            expected,
+            rgba.len()
+        ));
+    }
+
+    // RGBA → BGRA（CF_DIB 需要 BGRA）。
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for chunk in rgba.chunks_exact(4) {
+        bgra.push(chunk[2]); // B
+        bgra.push(chunk[1]); // G
+        bgra.push(chunk[0]); // R
+        bgra.push(chunk[3]); // A
+    }
+
+    crate::infra::platform::clipboard::write_bgra_to_clipboard(&bgra, w, h)?;
+
+    // 隐藏 overlay + 清空 SESSION
+    crate::infra::platform::window::hide_screenshot_overlay(&app);
+
+    tracing::info!(x, y, w, h, "编辑后截图已保存到剪贴板");
+    Ok(())
+}
+
+/// 确认带编辑的截图选区（PNG base64 路径）。
+///
+/// 前端把选区绘制到临时 canvas 后调用 `canvas.toDataURL('image/png')`，得到 PNG data URL，
+/// 直接传 base64 给后端。后端解码 PNG → RGBA → BGRA 后写入剪贴板，避免原始 RGBA 字节经
+/// JSON IPC 传输带来的大内存占用与序列化延迟。
+#[tauri::command]
+pub async fn capture_region_png(
+    app: tauri::AppHandle,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    base64: String,
+) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    crate::infra::platform::clipboard::write_png_to_clipboard(&base64, w, h)?;
+    let t_write = t0.elapsed();
+
+    // 隐藏 overlay + 清空 SESSION
+    crate::infra::platform::window::hide_screenshot_overlay(&app);
+    let t_total = t0.elapsed();
+
+    tracing::info!(
+        x, y, w, h,
+        write_ms = t_write.as_millis() as u64,
+        total_ms = t_total.as_millis() as u64,
+        base64_len = base64.len(),
+        "编辑后截图(PNG)已保存到剪贴板"
+    );
+    Ok(())
+}
+
+/// 读取剪贴板图片，返回 PNG 字节数组（供截图贴图功能使用）。
+///
+/// 剪贴板无图片或非 DIB 格式时返回 `Ok(None)`；Win32 调用失败返回 `Err`。
+#[tauri::command]
+pub async fn read_clipboard_image() -> Result<Option<Vec<u8>>, String> {
+    let result = tokio::task::spawn_blocking(crate::infra::platform::clipboard::read_current_image)
+        .await
+        .map_err(|e| format!("读取剪贴板图片任务失败: {e}"))?;
+    Ok(result)
+}
+
+/// 固定截图选区：创建一个无边框置顶浮动窗口显示编辑后的截图。
+///
+/// `rgba` 为选区矩形在前端 canvas 上的 RGBA 像素数据（top-down，每行 `w*4` 字节）。
+/// 后端编码为 PNG 并创建独立窗口，窗口支持拖拽移动和滚轮缩放。
+#[tauri::command]
+pub async fn pin_screenshot(
+    app: tauri::AppHandle,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+) -> Result<String, String> {
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "选区尺寸溢出".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA 数据长度不匹配: 期望 {} 字节, 实际 {} 字节",
+            expected,
+            rgba.len()
+        ));
+    }
+
+    crate::infra::platform::window::create_pin_window(&app, rgba, x, y, w, h)
+}
+
+/// 固定截图选区（PNG base64 路径）：直接接收前端编码好的 PNG data URL。
+///
+/// 后端不再重新编码 PNG，直接创建固定窗口并把 base64 透传给前端 chord-pin.html 显示，
+/// 消除 `pin_screenshot` 中 RGBA → PNG 编码的延迟。
+#[tauri::command]
+pub async fn pin_screenshot_png(
+    app: tauri::AppHandle,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    base64: String,
+) -> Result<String, String> {
+    let t0 = std::time::Instant::now();
+    let label = crate::infra::platform::window::create_pin_window_from_png(&app, base64.clone(), x, y, w, h)?;
+    tracing::info!(
+        x, y, w, h,
+        elapsed_ms = t0.elapsed().as_millis() as u64,
+        base64_len = base64.len(),
+        %label,
+        "固定截图(PNG)窗口已创建"
+    );
+    Ok(label)
+}
+
+/// 向指定固定窗口下发翻译文本覆盖层数据。
+///
+/// 前端完成截图翻译后，将逐行译文、坐标框、样式通过本命令转发到对应的 pin-* 窗口，
+/// 由 chord-pin.html 在图片上方渲染覆盖层。
+#[tauri::command]
+pub async fn emit_pin_overlay(
+    app: tauri::AppHandle,
+    label: String,
+    width: u32,
+    height: u32,
+    lines: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    use tauri::Emitter;
+    let payload = serde_json::json!({
+        "label": label,
+        "width": width,
+        "height": height,
+        "lines": lines,
+    });
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.emit("pin-translate-overlay", payload);
+    }
+    Ok(())
+}
+
+/// 对截图选区进行 OCR 识别，并把识别到的文字写入剪贴板。
+///
+/// 前端把选区绘制到临时 canvas 后调用 `canvas.toDataURL('image/png')`，后端解码 PNG
+/// 并调用 Windows 内置 OCR 引擎（WinRT），识别结果写入系统剪贴板。
+#[tauri::command]
+pub async fn ocr_screenshot(
+    app: tauri::AppHandle,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    base64: String,
+) -> Result<String, String> {
+    let t0 = std::time::Instant::now();
+
+    let payload = base64
+        .strip_prefix("data:image/png;base64,")
+        .or_else(|| base64.strip_prefix("data:image/png;charset=utf-8;base64," ))
+        .unwrap_or(&base64);
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|e| format!("base64 解码失败: {e}"))?;
+
+    let text = tokio::task::spawn_blocking(move || {
+        crate::infra::platform::ocr::recognize_text_from_png(&png_bytes)
+    })
+    .await
+    .map_err(|e| format!("OCR 任务失败: {e}"))??;
+
+    crate::infra::platform::clipboard::write_text_to_clipboard(&text)?;
+
+    // 隐藏 overlay + 清空 SESSION
+    crate::infra::platform::window::hide_screenshot_overlay(&app);
+
+    tracing::info!(
+        x, y, w, h,
+        elapsed_ms = t0.elapsed().as_millis() as u64,
+        text_len = text.len(),
+        "截图 OCR 已识别并复制到剪贴板"
+    );
+    Ok(text)
+}
+
+/// 截图翻译：识别选区文字并逐行翻译，返回原文/译文/坐标框供前端回贴。
+#[derive(serde::Serialize)]
+pub struct TranslatedLine {
+    pub original: String,
+    pub translated: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(serde::Serialize)]
+pub struct TranslateScreenshotResult {
+    pub lines: Vec<TranslatedLine>,
+}
+
+#[tauri::command]
+pub async fn translate_screenshot(
+    app: tauri::AppHandle,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    base64: String,
+) -> Result<TranslateScreenshotResult, String> {
+    let t0 = std::time::Instant::now();
+
+    let payload = base64
+        .strip_prefix("data:image/png;base64,")
+        .or_else(|| base64.strip_prefix("data:image/png;charset=utf-8;base64,"))
+        .unwrap_or(&base64);
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|e| format!("base64 解码失败: {e}"))?;
+
+    // OCR：拿到每行文字与坐标框
+    let lines = tokio::task::spawn_blocking(move || {
+        crate::infra::platform::ocr::recognize_lines_from_png(&png_bytes)
+    })
+    .await
+    .map_err(|e| format!("OCR 任务失败: {e}"))??;
+
+    // 读取翻译插件配置
+    let settings = {
+        let engine = app.state::<std::sync::Arc<crate::domain::plugin::PluginEngine>>();
+        let plugin_config = engine.get_config("builtin.translate").unwrap_or_default();
+        crate::domain::translation::Settings::from_json(&plugin_config.settings)
+    };
+
+    // 逐行翻译（保持顺序）
+    let mut translated = Vec::with_capacity(lines.len());
+    for line in lines {
+        let text = line.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let target_lang = crate::domain::translation::Lang::auto_swap(text, settings.target_lang);
+        let result = crate::domain::translation::try_translate(
+            text,
+            target_lang,
+            settings.default_engine,
+            &settings,
+        )
+        .await;
+
+        translated.push(TranslatedLine {
+            original: text.to_string(),
+            translated: result.ok().flatten().unwrap_or_else(|| text.to_string()),
+            x: line.x,
+            y: line.y,
+            w: line.w,
+            h: line.h,
+        });
+    }
+
+    tracing::info!(
+        x, y, w, h,
+        elapsed_ms = t0.elapsed().as_millis() as u64,
+        line_count = translated.len(),
+        "截图翻译完成"
+    );
+    Ok(TranslateScreenshotResult { lines: translated })
+}
+
 /// 隐藏截图覆盖窗（ESC / 失焦 / 选区过小时调）。
 #[tauri::command]
 pub fn hide_screenshot_overlay(app: tauri::AppHandle) {
     crate::infra::platform::window::hide_screenshot_overlay(&app);
+}
+
+/// 前端截图 overlay 完成加载并渲染后调用，Rust 侧再 show 窗口。
+///
+/// 复用窗口时，若不在前端就绪后再 show，会在 `__blinkReloadScreenshot` 执行前
+/// 闪出上一次的选区/虚线框。此命令作为就绪信号，确保窗口只在全新帧渲染后显示。
+#[tauri::command]
+pub fn screenshot_overlay_ready(app: tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("chord-screenshot") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
 }
 
 /// 轮询选区缓存（chord-ball 前端 200ms 轮询，检测划词是否成功）。
@@ -336,7 +645,7 @@ pub async fn confirm_chord_selection(app: tauri::AppHandle) -> Result<(), String
 
 /// 列出所有已注册的 Chord 动作元数据（0.8.5 §六 Ghost overlay 提示层渲染用）。
 ///
-/// 每条：`{ id, key, label, surface }`。已 disabled 的跳过；label 按当前 UI 语言解析。
+/// 每条：`{ id, binding, label, surface }`。已 disabled 的跳过；label 按当前 UI 语言解析。
 #[tauri::command]
 pub async fn list_chord_actions(app: tauri::AppHandle) -> Vec<serde_json::Value> {
     let pool = app.state::<sqlx::SqlitePool>();
@@ -545,8 +854,9 @@ pub async fn get_config(app: tauri::AppHandle) -> crate::app::config::AppConfig 
 ///
 /// **AppConfig 分片**：`language` / `log_level` / `auto_start` / `hotkey` /
 /// `tap_threshold` / `grace_period` / `general_config` / `autosuggest` /
-/// `chord_toggles` / `clipboard_enabled` / `disabled_builtin_actions` /
-/// `disabled_context_bindings` / `disabled_chord_actions` / `window_opacity`
+/// `chord_toggles` / `chord_keys` / `clipboard_enabled` /
+/// `disabled_builtin_actions` / `disabled_context_bindings` / `disabled_chord_actions` /
+/// `window_opacity`
 ///
 /// **引擎配置**：`file_search` / `start_menu_config` / `calc_config` / `global_proxy`
 ///
@@ -656,6 +966,17 @@ pub async fn set_config(
             ).await?;
             let _ = app.emit("blink://config-changed", ());
             tracing::info!(v.chord_enabled, v.chord_hint_visible, "Chord 开关已更新");
+        }
+        "chord_keys" => {
+            let chord_keys: HashMap<String, crate::domain::chord::ChordBinding> =
+                serde_json::from_value(value).map_err(|e| e.to_string())?;
+            crate::app::config::update_chord_keys(&pool, chord_keys.clone()).await?;
+            if let Some(reg) = app.try_state::<std::sync::Arc<crate::domain::chord::ChordRegistry>>() {
+                reg.set_key_overrides(chord_keys.clone());
+            }
+            crate::infra::platform::hotkey::update_global_chords(chord_keys.clone());
+            let _ = app.emit("blink://config-changed", ());
+            tracing::info!(count = chord_keys.len(), "Chord 按键映射已更新");
         }
 
         // ── Disable 列表 ──────────────────────────────────────────────────
