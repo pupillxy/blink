@@ -1,0 +1,32 @@
+﻿cargo :    Compiling blink v0.9.8 (D:\dev\spotlight\blink)
+所在位置 行:1 字符: 5
++ & { cargo build --release 2>&1 | Out-File build_out2.txt -Encoding ut ...
++     ~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling bl...potlight\blink):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+warning: variants `Permission` and `Cancelled` are never constructed
+  --> src\domain\capability\error.rs:23:5
+   |
+17 | pub enum CapabilityError {
+   |          --------------- variants in this enum
+...
+23 |     Permission {
+   |     ^^^^^^^^^^
+...
+33 |     Cancelled,
+   |     ^^^^^^^^^
+   |
+   = note: `CapabilityError` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysi
+s
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `name` is never used
+  --> src\domain\translation\mod.rs:41:8
+   |
+29 | impl Engine {
+   | ----------- method in this implementation
+...
+41 |     fn name(&self) -> &'static str {
+   |        ^^^^
+

@@ -261,8 +261,24 @@ unsafe extern "system" fn sysmenu_block_proc(
 
 /// 给截图 overlay 窗口安装命中测试拦截，强制整个窗口（含边缘）返回 HTCLIENT。
 /// 这样鼠标移到屏幕边缘时不会变成系统 resize 光标，点击也不会触发窗口调整大小。
+///
+/// **双保险**：除了此 window proc 拦截，还调用 `remove_resize_border` 直接去掉
+/// WS_THICKFRAME 样式。WebView2 有时会覆盖 window proc 导致拦截失效，
+/// 直接改样式是最可靠的方式。
 pub fn install_screenshot_hit_test_handler(hwnd: HWND) {
     unsafe {
+        // 1. 直接移除 WS_THICKFRAME + WS_CAPTION，根治系统 resize 光标
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let new_style = style & !(WS_CAPTION.0 as isize) & !(WS_THICKFRAME.0 as isize);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+
+        // 2. window proc 拦截 WM_NCHITTEST 作为双保险
         let original = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, screenshot_hit_test_proc as *const () as usize as isize);
         let _ = SCREENSHOT_ORIGINAL_WNDPROC.set(original);
     }
