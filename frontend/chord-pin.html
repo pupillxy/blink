@@ -90,6 +90,37 @@
       #container:hover #size-hint {
         opacity: 1;
       }
+      #loading {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        background: rgba(0, 0, 0, 0.85);
+        color: #fff;
+        font-size: 14px;
+        padding: 8px 16px;
+        border-radius: 8px;
+        pointer-events: none;
+        z-index: 6;
+        display: none;
+        align-items: center;
+        gap: 8px;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+      }
+      #loading.active {
+        display: flex;
+      }
+      #loading .spinner {
+        width: 14px;
+        height: 14px;
+        border: 2px solid rgba(255, 255, 255, 0.3);
+        border-top-color: #fff;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin {
+        to { transform: rotate(360deg); }
+      }
     </style>
   </head>
   <body>
@@ -98,6 +129,7 @@
       <div id="overlay-layer"></div>
       <button id="close-btn" title="关闭">×</button>
       <div id="size-hint"></div>
+      <div id="loading"><span class="spinner"></span>翻译中...</div>
     </div>
 
     <script type="module">
@@ -109,9 +141,14 @@
       const sizeHint = document.getElementById("size-hint");
       const overlayLayer = document.getElementById("overlay-layer");
       const container = document.getElementById("container");
+      const loadingEl = document.getElementById("loading");
 
       const urlParams = new URLSearchParams(window.location.search);
       const label = urlParams.get("label") || "";
+      const isTranslating = urlParams.get("translating") === "1";
+      if (isTranslating) {
+        loadingEl.classList.add("active");
+      }
 
       let win = null;
       let naturalWidth = 0;
@@ -131,6 +168,8 @@
 
       function applyOverlay(overlay) {
         if (!overlay) return;
+        // 收到译文覆盖层后隐藏“翻译中...”提示
+        loadingEl.classList.remove("active");
         const ow = overlay.width || naturalWidth || 1;
         const oh = overlay.height || naturalHeight || 1;
         const lines = overlay.lines || [];
