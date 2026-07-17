@@ -224,9 +224,13 @@ pub fn is_visible() -> bool {
 
 const WM_SYSCOMMAND: u32 = 0x0112;
 const SC_KEYMENU: usize = 0xF100;
+const WM_NCHITTEST: u32 = 0x0084;
+const HTCLIENT: isize = 1;
 
 /// 原始窗口过程（替换后存回，转交原逻辑用）。
 static ORIGINAL_WNDPROC: OnceLock<isize> = OnceLock::new();
+/// 截图 overlay 窗口原始窗口过程。
+static SCREENSHOT_ORIGINAL_WNDPROC: OnceLock<isize> = OnceLock::new();
 
 /// 拦截 Alt+Space 系统菜单（替换窗口过程，吞掉 SC_KEYMENU）。主窗口虽无边框仍响应
 /// Alt+Space 弹出移动/最大化菜单，前端 preventDefault 与去 WS_SYSMENU 都无效，
@@ -249,6 +253,31 @@ unsafe extern "system" fn sysmenu_block_proc(
     }
     let original = ORIGINAL_WNDPROC.get().copied().unwrap_or(0);
     // edition 2024：unsafe fn 内的 unsafe 操作需显式 unsafe block
+    unsafe {
+        let proc: WNDPROC = std::mem::transmute::<isize, WNDPROC>(original);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 给截图 overlay 窗口安装命中测试拦截，强制整个窗口（含边缘）返回 HTCLIENT。
+/// 这样鼠标移到屏幕边缘时不会变成系统 resize 光标，点击也不会触发窗口调整大小。
+pub fn install_screenshot_hit_test_handler(hwnd: HWND) {
+    unsafe {
+        let original = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, screenshot_hit_test_proc as *const () as usize as isize);
+        let _ = SCREENSHOT_ORIGINAL_WNDPROC.set(original);
+    }
+}
+
+unsafe extern "system" fn screenshot_hit_test_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTCLIENT);
+    }
+    let original = SCREENSHOT_ORIGINAL_WNDPROC.get().copied().unwrap_or(0);
     unsafe {
         let proc: WNDPROC = std::mem::transmute::<isize, WNDPROC>(original);
         CallWindowProcW(proc, hwnd, msg, wparam, lparam)
@@ -613,7 +642,9 @@ pub fn show_screenshot_overlay(
         // 避免复用时仍带 preheat 参数导致前端不加载截图。
         let _ = win.eval("location.replace('chord-screenshot.html')");
         if let Ok(hwnd) = win.hwnd() {
-            place_at_physical(HWND(hwnd.0 as _), meta.virtual_x, meta.virtual_y, meta.width, meta.height);
+            let hwnd = HWND(hwnd.0 as _);
+            place_at_physical(hwnd, meta.virtual_x, meta.virtual_y, meta.width, meta.height);
+            install_screenshot_hit_test_handler(hwnd);
         }
         return Ok(());
     }
@@ -635,7 +666,9 @@ pub fn show_screenshot_overlay(
         .map_err(|e| e.to_string())?;
 
     if let Ok(hwnd) = win.hwnd() {
-        place_at_physical(HWND(hwnd.0 as _), meta.virtual_x, meta.virtual_y, meta.width, meta.height);
+        let hwnd = HWND(hwnd.0 as _);
+        place_at_physical(hwnd, meta.virtual_x, meta.virtual_y, meta.width, meta.height);
+        install_screenshot_hit_test_handler(hwnd);
     }
 
     Ok(())
